@@ -240,3 +240,31 @@ sidecar `<gcode>.colourmap.json` 是必需的一环：没有它只能核对 C，
   或把件换到已验证的槽位重发，用「换通道不换文件」定位。
 - 拉起 Orca：WMI `Win32_Process Create` 的 CommandLine **只写 exe 绝对路径**（带 `--start /b` 会秒退）。
 - `scan_token_wide.py` 的输出是**纯 list**，不是 dict。
+
+## 排布规则（2026-11-30 用户定，已固化进 slice_job.py）
+
+**同色多件 → 一板逐层（by layer），一次打完。** 单色不需要换料，逐层时所有件同步升高，喷嘴始终在当前层高度，
+横梁不会低空横扫已打高件 —— 因此「高件必须在最后」这条 by-object 限制对单色逐层不适用，69mm 高件也能和小件同板。
+
+**异色多件 → 逐件（by object）**，且非最后一件高过 ~30mm 就必须拆单（33mm 横梁红线，11-21 撞机事故）。
+
+实现：`06_脚本/slice_job.py` 会自动判断 `len(colors)==1 and len(objects)>1` → `seq="by layer"`，
+同时**不再**把 3mf 的 plate 级 `print_sequence` 补丁成 by object（否则元数据会压过 API 设置）；
+`print_gate.py` 对「单色 + by layer」放行（降为 WARN），并跳过不适用件间距离/高度顺序核对。
+
+## 工具收尾：用完 Orca 必须关（2026-12-01 用户定）
+
+**切片完成后立刻关闭 OrcaSlicer，不要留着。** 理由：① 它会一直占着 127.0.0.1:13130 与几百 MB 内存；
+② 反复 WMI 拉起会双绑定同一端口（曾出过两个实例同时监听 13130，见「关掉重复 Orca」）；
+③ 留着会让「现在这台机器上的 Orca 是不是我这次开的」变得不可判断，事故复盘时扯不清。
+
+收尾命令（切片/发送链路结束时执行一次，尤其最后一件发完之后）：
+
+```bash
+powershell -NoProfile -Command "Get-Process orca-slicer -ErrorAction SilentlyContinue | Stop-Process -Force"
+# 顺带把为取 token 拉起的客户端也关掉（token 已落盘就不用它常驻）
+powershell -NoProfile -Command "Get-Process AnycubicSlicerNext -ErrorAction SilentlyContinue | Stop-Process -Force"
+```
+
+自查：`tasklist /fi "imagename eq orca-slicer.exe"` 应返回「No tasks are running」；
+`curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:13130/api/v1/status -H "X-Api-Token: $ORCA_API_TOKEN"` 应非 200。
