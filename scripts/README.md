@@ -59,3 +59,21 @@ plan.json：`{"colors":[...], "slots":[T i→物理槽 0 基], "map":{"原extrud
 ### `scan_token_wide.py` — memscan 取云端 token
 `python scan_token_wide.py <pid>`，ASCII + UTF-16LE 双扫进程内存，输出 `token_wide_<pid>.json`。
 取 **236 长度**那条，用 `kx_mcp_server._hdr()` 请求 printersStatus 验 `code==1`，再**双写**两个 token 文件。
+
+### `print_gate.py` 第七项：换料横扫（12-05 石榴A 撞机后新增）
+固件换料逻辑：一件打完 → 床不动（Y 不变）→ X 直接走到机器最左端排丝 → 之后才动 Y。
+模型：第 i 件打完时喷嘴 Z = 该件顶面 + 0.4；横扫线 = 沿 Y 不变向左；线上（Y 外扩 20mm）更早打好的件比它高 → FAIL，并自动枚举可行的打印顺序。
+```
+python print_gate.py x.gcode --slots 0,1,2 [--accept-any 1] [--sweep-lift 0]
+```
+- `--sweep-lift <mm>`：只有用户明确确认「固件横扫前会先抬升多少」时才传，默认 0。
+- 环境变量：`PRINT_GATE_SWEEP_R`（默认 20）、`PRINT_GATE_SWEEP_MARGIN`（默认 1.0）。
+- `kx_send(..., sweep_lift=<mm>)` 同义；旧参数名 `allow_onbed` 仍可用（等价于 `sweep_lift`）。
+
+### `fc_calib.py` / `fc_validate.py` — 用云端历史回放校验换料横扫模型
+```
+KX_WS=<工作区根> python fc_calib.py      # 拉云端 printHistory（103 条/4 页）→ <WS>/_tmp3d/hist_full.json + fc_calib.json
+KX_WS=<工作区根> python fc_validate.py    # 对 01_打印记录 里所有多色逐件档跑 change_sweep，按云端结局列表
+```
+只读云端、不发任何任务。需要有效 token（见 `scan_token_wide.py`）。
+

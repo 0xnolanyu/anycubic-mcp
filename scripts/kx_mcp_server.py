@@ -496,7 +496,7 @@ def kx_rack_detail() -> dict:
 def kx_send(file: str, slots: list[int] = [1], force_clean: bool = False,
             skip_vision: bool = False, force_repeat: bool = False,
             expect: dict | None = None, accept_any: list[int] | None = None,
-            clean_confirmed: str = "", allow_onbed: float | None = None) -> dict:
+            clean_confirmed: str = "", sweep_lift: float = 0.0, allow_onbed: float | None = None) -> dict:
     """上传 + 启动打印。默认六查：忙碌/清盘/视觉床面/耗材映射/是否已经打过/换料碰撞。"""
     if not force_clean:
         dup = _dup_check(file, force_repeat=force_repeat)
@@ -552,7 +552,9 @@ def kx_send(file: str, slots: list[int] = [1], force_clean: bool = False,
         _pg_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'print_gate.py')
         _spec4 = _ilu4.spec_from_file_location('_print_gate', _pg_path)
         _pg = _ilu4.module_from_spec(_spec4); _spec4.loader.exec_module(_pg)
-        _r = _pg.check(file, slots, accept_any or [], allow_onbed=allow_onbed)
+        # sweep_lift：人工确认固件换料横扫前会先抬升的高度(mm)，默认 0 = 不假设抬升；只放行加了这段抬升后净空够的件
+        _lift = sweep_lift if allow_onbed is None else float(allow_onbed)   # allow_onbed 是旧参数名
+        _r = _pg.check(file, slots, accept_any or [], sweep_lift=_lift)
         if not _r['ok']:
             return {"ok": False, "stage": "five_check",
                     "msg": "五项检查未通过: " + "; ".join(_r['fails']) + "。改切片或改摆放后重发, 不可强制发送。",
