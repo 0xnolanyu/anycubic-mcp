@@ -19,7 +19,11 @@ sys.path.insert(0, HERE)
 
 # Orca/Anycubic 机器净空（extruder clearance for Kobra X）
 CLEAR_RADIUS = 45.0        # 挤出机横向半径：两件平面最短距离须 >= 该值
-CLEAR_HEIGHT_TO_ROD = float(os.environ.get("PRINT_GATE_HEIGHT_ROD", 30.0))  # 龙门净空；Kobra X 为床移动式，可放宽到 200
+CLEAR_HEIGHT_TO_ROD = float(os.environ.get("PRINT_GATE_HEIGHT_ROD", 30.0))  # 龙门净空。不要放宽：11-21 放宽到 200 后撞了横梁
+# 2026-12-05 石榴A 撞机：26.1mm 高件先打、留在床上，第 3 次换料时被固件换料动作撞到。
+# 换料动作的路线/高度不在 gcode 里，无法机械核对 → 多色逐件单里，换料时还留在床上的件
+# 高过此值一律拒发，除非显式 allow_onbed（人工放行，留痕）。10mm 是保守取值，不是实测值。
+MULTI_TOOL_ONBED_MAX = float(os.environ.get("PRINT_GATE_MULTI_ONBED", 10.0))
 SOFT_GAP = 60.0            # 我们自己的排版安全线（Orca 实测 60 会报"太近"，80 通过）
 
 
@@ -74,11 +78,12 @@ def parse_gcode(path: str) -> dict:
                 if " E" in s:
                     # 只在「挤出移动」时记 Z：空驶的抬升 Z 会把矮件误报成高件
                     cur["zmax"] = max(cur["zmax"], z if z is not None else cur.get("z_last", 0.0))
-                x = _f(s, " X"); y = _f(s, " Y")
-                if x is not None:
-                    cur["xmin"] = min(cur["xmin"], x); cur["xmax"] = max(cur["xmax"], x)
-                if y is not None:
-                    cur["ymin"] = min(cur["ymin"], y); cur["ymax"] = max(cur["ymax"], y)
+                if " E" in s:  # 只统计挤出移动，跳过空驶（by layer 下空驶会横跨整床）
+                    x = _f(s, " X"); y = _f(s, " Y")
+                    if x is not None:
+                        cur["xmin"] = min(cur["xmin"], x); cur["xmax"] = max(cur["xmax"], x)
+                    if y is not None:
+                        cur["ymin"] = min(cur["ymin"], y); cur["ymax"] = max(cur["ymax"], y)
     return {"objs": objs, "header": header, "t_seq": t_seq}
 
 
@@ -156,18 +161,30 @@ def parse_sweep(path: str) -> dict:
 
 
 def check(gcode: str, slots: list[int], accept_any: list[int] | None = None,
-          table: dict | None = None) -> dict:
+          table: dict | None = None, allow_onbed: float | None = None) -> dict:
     accept_any = list(accept_any or [])
     p = parse_gcode(gcode)
     objs = list(p["objs"].values())
     h = p["header"]
     fails, warns, info = [], [], {}
+    degenerate = bool(objs) and len(objs) > 1 and all(
+        o["xmin"] == objs[0]["xmin"] and o["xmax"] == objs[0]["xmax"]
+        and o["ymin"] == objs[0]["ymin"] and o["ymax"] == objs[0]["ymax"] for o in objs)
+    if degenerate:
+        warns.append("[碰撞] gcode 无逐对象标记（by layer 常见），件间距离与高度-顺序无法机械核对，已跳过（视为单件）")
 
     # ---- 1. 逐件打印 ----
     seq = (h.get("print_sequence") or "").strip()
     info["print_sequence"] = seq or "(未声明)"
+    info["layer_single"] = False
+    used_t_all = sorted({o["t"] for o in objs}) if objs else []
+    layer_single = seq == "by layer" and len(used_t_all) <= 1
+    info["layer_single"] = layer_single
     if seq != "by object":
-        fails.append(f"[逐件] print_sequence={seq or '(空)'}，不是 by object（会变成逐层换料上百次）")
+        if layer_single:
+            warns.append("[逐件] print_sequence=by layer（单色逐层：三件同步升高，不存在低空横扫已打件的问题，放行）")
+        else:
+            fails.append(f"[逐件] print_sequence={seq or '(空)'}，不是 by object（会变成逐层换料上百次）")
 
     # ---- 2. 支撑 ----
     total_support = sum(o["support"] for o in objs)
@@ -186,7 +203,7 @@ def check(gcode: str, slots: list[int], accept_any: list[int] | None = None,
             pairs.append({"a": objs[i]["name"], "b": objs[j]["name"],
                           "gap": round(g, 2), "dx": round(dx, 2), "dy": round(dy, 2)})
             min_gap = g if min_gap is None else min(min_gap, g)
-            if g < CLEAR_RADIUS:
+            if (not degenerate) and (not layer_single) and g < CLEAR_RADIUS:
                 fails.append(f"[碰撞] {objs[i]['name']} <-> {objs[j]['name']} 平面最短 {g:.1f}mm < {CLEAR_RADIUS}mm")
     info["pairs"] = pairs
     info["min_gap"] = round(min_gap, 2) if min_gap is not None else None
@@ -197,7 +214,7 @@ def check(gcode: str, slots: list[int], accept_any: list[int] | None = None,
         order_desc.append({"i": idx + 1, "name": o["name"], "t": o["t"], "zmax": round(o["zmax"], 2),
                            "support": o["support"],
                            "xy": [round(o["xmin"], 1), round(o["ymin"], 1), round(o["xmax"], 1), round(o["ymax"], 1)]})
-        if idx < len(objs) - 1 and o["zmax"] > CLEAR_HEIGHT_TO_ROD:
+        if (not degenerate) and (not layer_single) and seq == "by object" and idx < len(objs) - 1 and o["zmax"] > CLEAR_HEIGHT_TO_ROD:
             fails.append(f"[碰撞] 第 {idx+1} 件 {o['name']} 高 {o['zmax']:.1f}mm > 龙门净空 {CLEAR_HEIGHT_TO_ROD}mm，后面还有件")
     info["order"] = order_desc
 
@@ -243,9 +260,35 @@ def check(gcode: str, slots: list[int], accept_any: list[int] | None = None,
     except Exception as e:
         fails.append("[扫床] 扫描失败: %s: %s" % (type(e).__name__, e))
 
+    # ---- 7. 换料时床上留件（2026-12-05 石榴A 撞机固化）----
+    # 逐件 + 多工具：换料动作由固件执行，路线/高度不在 gcode 里。最后一次换料之前的件都还留在床上。
+    info["multi_tool"] = False
+    info["onbed_at_change"] = []
+    if (not degenerate) and (not layer_single) and seq == "by object" and len(objs) > 1:
+        n_change = sum(1 for i in range(len(objs) - 1) if objs[i]["t"] != objs[i + 1]["t"])
+        last_change = max([i for i in range(len(objs) - 1) if objs[i]["t"] != objs[i + 1]["t"]], default=-1)
+        if last_change >= 0:
+            info["multi_tool"] = True
+            info["n_change"] = n_change
+            limit = MULTI_TOOL_ONBED_MAX if allow_onbed is None else float(allow_onbed)
+            for i in range(last_change + 1):
+                o = objs[i]
+                info["onbed_at_change"].append({"i": i + 1, "name": o["name"], "zmax": round(o["zmax"], 2),
+                                                "xy": [round(o["xmin"], 1), round(o["ymin"], 1),
+                                                       round(o["xmax"], 1), round(o["ymax"], 1)]})
+                if o["zmax"] > limit:
+                    fails.append(
+                        "[换料] 多色逐件单共 %d 次换料，第 %d 件 %s 高 %.1fmm 在换料时还留在床上，高过允许值 %.1fmm。"
+                        "换料动作路线不在 gcode 里、查不了（12-05 石榴A 26.1mm 件被撞）；"
+                        "高件请单独切成单色单最后打，或由人工显式放行(--allow-onbed)"
+                        % (n_change, i + 1, o["name"], o["zmax"], limit))
+                elif o["zmax"] > MULTI_TOOL_ONBED_MAX:
+                    warns.append("[换料] 人工放行：第 %d 件 %s 高 %.1fmm 在换料时留在床上（allow_onbed=%.1f）"
+                                 % (i + 1, o["name"], o["zmax"], limit))
+
     ok = not fails
     return {"ok": ok, "gcode": os.path.basename(gcode), "slots": slots,
-            "accept_any": accept_any, "fails": fails, "warns": warns, "info": info,
+            "accept_any": accept_any, "allow_onbed": allow_onbed, "fails": fails, "warns": warns, "info": info,
             "colour": colour, "sweep": sweep, "requires_empty_bed": requires_empty}
 
 
@@ -255,6 +298,8 @@ def main():
     ap.add_argument("--slots", required=True, help="T i 对应物理槽（0 基），如 3,0,2")
     ap.add_argument("--accept-any", default="", help="允许颜色不符的 T 号（逗号分隔），如 0")
     ap.add_argument("--declare", default="", help='临时声明槽色 1 基: "1=#FFFFFF,2=#DCF478"')
+    ap.add_argument("--allow-onbed", type=float, default=None,
+                    help="多色逐件单：人工放行『换料时床上留件』的高度上限 mm（默认 %.1f，超过即拒发）" % MULTI_TOOL_ONBED_MAX)
     ap.add_argument("--json", action="store_true")
     a = ap.parse_args()
     if a.declare:
@@ -262,12 +307,12 @@ def main():
         subprocess.run([sys.executable, os.path.join(HERE, "colour_map.py"), "--declare", a.declare], check=False)
     slots = [int(x) for x in a.slots.split(",") if x.strip()]
     anyt = [int(x) for x in a.accept_any.split(",") if x.strip()]
-    r = check(a.gcode, slots, anyt)
+    r = check(a.gcode, slots, anyt, allow_onbed=a.allow_onbed)
     if a.json:
         print(json.dumps(r, ensure_ascii=False))
         return 0 if r["ok"] else 2
     print(f"\n=== 开打前五项检查: {r['gcode']} ===")
-    print(f"1) 逐件打印   : {'OK' if r['info']['print_sequence'] == 'by object' else 'FAIL'}  ({r['info']['print_sequence']})")
+    print(f"1) 逐件打印   : {'OK' if (r['info']['print_sequence'] == 'by object' or r['info'].get('layer_single')) else 'FAIL'}  ({r['info']['print_sequence']}{'，单色逐层' if r['info'].get('layer_single') else ''})")
     print(f"2) 支撑       : {r['info']['support_segments']} 段  {r['info']['support_per_object']}")
     print(f"3) 间距       : 最紧 {r['info']['min_gap']}mm（安全线 {SOFT_GAP} / 硬线 {CLEAR_RADIUS}）")
     for p in r["info"]["pairs"]:
@@ -283,6 +328,16 @@ def main():
           f"收尾 {en.get('len_mm')}mm Z={en.get('zmin')}")
     print(f"               → 需要空盘开打: {'是' if r.get('requires_empty_bed') else '否'}"
           f"（是则跳过视觉必须给 clean_confirmed 凭证）")
+
+    if r["info"].get("multi_tool"):
+        ob = r["info"].get("onbed_at_change") or []
+        lim = MULTI_TOOL_ONBED_MAX if a.allow_onbed is None else a.allow_onbed
+        over = [x for x in ob if x["zmax"] > lim]
+        print("7) 换料留件   : 多色逐件共 " + str(r["info"].get("n_change")) + " 次换料，换料时床上留有 "
+              + ", ".join("%s(高%smm)" % (x["name"], x["zmax"]) for x in ob)
+              + "  允许上限 %smm" % lim + ("  ← 超限" if over else ""))
+    else:
+        print("7) 换料留件   : 不适用（单色逐件或逐层单色，无换料）")
     for w in r["warns"]:
         print("  WARN " + w)
     for f_ in r["fails"]:

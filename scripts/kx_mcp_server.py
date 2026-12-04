@@ -496,7 +496,7 @@ def kx_rack_detail() -> dict:
 def kx_send(file: str, slots: list[int] = [1], force_clean: bool = False,
             skip_vision: bool = False, force_repeat: bool = False,
             expect: dict | None = None, accept_any: list[int] | None = None,
-            clean_confirmed: str = "") -> dict:
+            clean_confirmed: str = "", allow_onbed: float | None = None) -> dict:
     """上传 + 启动打印。默认六查：忙碌/清盘/视觉床面/耗材映射/是否已经打过/换料碰撞。"""
     if not force_clean:
         dup = _dup_check(file, force_repeat=force_repeat)
@@ -541,8 +541,10 @@ def kx_send(file: str, slots: list[int] = [1], force_clean: bool = False,
                     "msg": "颜色机械对齐失败: " + "; ".join(_g['fails']) +
                            "。按原始工程的 extruder->filament_colour 顺序重切该件, 不可强制发送。",
                     "table": _g['table'], "colours": _g['colours'], "rack_source": _g['rack_source']}
-    except FileNotFoundError:
-        return {"ok": False, "stage": "colour_align", "msg": "找不到 colour_map.py——没有对齐能力等于没有保护, 拒绝发送。"}
+    except FileNotFoundError as e:
+        _miss = getattr(e, "filename", "") or str(e)
+        return {"ok": False, "stage": "colour_align",
+                "msg": "第八查遇到文件不存在: %s —— 若缺的是 colour_map.py 则没有对齐能力等于没有保护; 若缺的是 gcode 本身则文件路径有误。一律拒绝发送。" % _miss}
 
     # 第九查: 五项自动检查(碰撞/支撑/逐件/间距/颜色) —— 2026-11-21 起每次开打强制
     try:
@@ -550,7 +552,7 @@ def kx_send(file: str, slots: list[int] = [1], force_clean: bool = False,
         _pg_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'print_gate.py')
         _spec4 = _ilu4.spec_from_file_location('_print_gate', _pg_path)
         _pg = _ilu4.module_from_spec(_spec4); _spec4.loader.exec_module(_pg)
-        _r = _pg.check(file, slots, accept_any or [])
+        _r = _pg.check(file, slots, accept_any or [], allow_onbed=allow_onbed)
         if not _r['ok']:
             return {"ok": False, "stage": "five_check",
                     "msg": "五项检查未通过: " + "; ".join(_r['fails']) + "。改切片或改摆放后重发, 不可强制发送。",

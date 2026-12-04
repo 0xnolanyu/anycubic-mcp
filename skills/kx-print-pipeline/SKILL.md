@@ -268,3 +268,23 @@ powershell -NoProfile -Command "Get-Process AnycubicSlicerNext -ErrorAction Sile
 
 自查：`tasklist /fi "imagename eq orca-slicer.exe"` 应返回「No tasks are running」；
 `curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:13130/api/v1/status -H "X-Api-Token: $ORCA_API_TOKEN"` 应非 200。
+
+## 2026-12-05 石榴A：换料时床上留件 → 高件撞机（碰撞检查的盲区）
+
+**事故**：`20261204_宝石商石榴A_红棕白4件_逐件`（逐件：红 26.1 → 棕 11.9 → 白 6.6 → 红小 2.8，共 3 次换料）。
+红、棕、白打完，第 3 次换料（白 → 红小）时机床自己的换料动作撞上留在床上的 26.1mm 红大件。
+gcode 里的走位并不经过红件（件间移动都在 26.52mm 高位，走位仿真无穿件）——撞的是**不在 gcode 里的固件换料动作**。
+
+**为什么四道检查都没拦住**：Orca 的间距/高度校验、`print_gate` 的间距与 30mm 顺序线、`verify_switch_safety` 的 33mm 横梁模型、`_sweep_sim` 走位仿真，全都只核对 gcode 里的动作；换料时固件怎么走、走多高，没有任何一道检查有模型。当时拿「以前 4 单成功」当依据放行 —— 先例只证明「不一定撞」，不证明「安全」，而且那 4 单的件位与这单不同。用户在换料前已提出质疑，正确动作是**先建议暂停**再论证。
+
+**规则（已固化为 `print_gate` 第七项，`kx_send` 第九查自动带上）**
+- 逐件 + 多工具：最后一次换料之前的件都还留在床上。任一件高过 `MULTI_TOOL_ONBED_MAX`（默认 10mm，保守取值、非实测）→ REFUSE。
+- 人工放行：`python print_gate.py <gcode> --slots … --allow-onbed <mm>`；`kx_send(..., allow_onbed=<mm>)` —— 必须是用户在对话里明确同意后才能传；放行会记进 `five_warns`。
+- 高件的正解：单独切成单色单（零换料），最后打。
+- 30mm 顺序线（`CLEAR_HEIGHT_TO_ROD`）只管横梁，**不再**被当作「30mm 以下可以先打」的许可。
+
+**把盲区变成已知量（待办）**
+1. 录一次换料：两个 20×20×0.4mm 的双色小片，床上无高件、零风险；从视频读出换料动作的路线与高度，写成 keep-out 规则后，多色逐件才重新可检。
+2. 检查结论分三档：PASS / PASS-有未核对项（必须逐条列出并经用户确认）/ REFUSE —— 「PASS」不得隐藏未核对项。
+3. 监视脚本按 gcode 算出每次换料的预计时刻，提前提醒人去盯。
+4. 相机必须能拍到床面，否则空盘与出料都只能靠人确认。
