@@ -380,14 +380,24 @@ def _cpp_frame(wait_secs: int = 40) -> str:
         raise RuntimeError(
             "cfg.json 写入被拒（%s）；复用旧配置会拿到过期的黑帧。"
             "请以可写用户目录的权限运行，或手动执行 06_脚本/kx_snap_sys.py" % cfgp)
+    # 12-05 夜里 kx_cam.exe 没出帧却留下 3 小时前的旧图，旧图会被当成"现在的床面"去做视觉预检。
+    # 因此开流前先删旧帧；事后必须是本次新写的文件，否则报错（让预检失败，而不是看过期画面）。
+    import time as _time
+    try:
+        os.remove(outp)
+    except OSError:
+        pass
+    t0 = _time.time()
     try:
         cp = subprocess.run([os.path.join(CAM_DIR, "kx_cam.exe"), os.path.join(CAM_DIR, "cfg.json")],
                             capture_output=True, text=True, cwd=CAM_DIR, timeout=wait_secs + 30)
     finally:
         try: _send_order("1002")
         except Exception: pass
-    if not os.path.exists(outp):
-        raise RuntimeError("未收到视频帧: " + (cp.stdout or "").strip().splitlines()[-1][:120] if cp and cp.stdout else "未收到视频帧")
+    fresh = os.path.exists(outp) and os.path.getmtime(outp) >= t0 - 2
+    if not fresh:
+        tail = " | ".join(((cp.stdout or "") + " " + (cp.stderr or "")).strip().splitlines()[-3:])[:200] if cp else ""
+        raise RuntimeError("相机没有返回新帧（kx_cam.exe 未写出新文件，旧帧已删除不做判断）" + (f": {tail}" if tail else ""))
     return outp
 
 def _vision_bed_clear(jpg: str) -> dict:
