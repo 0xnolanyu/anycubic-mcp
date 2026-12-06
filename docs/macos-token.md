@@ -27,8 +27,11 @@ tokens for the embedded web pages:
 236-character HS512 JWT with the claims `create_time`, `exp`, `isCN`, `mode`
 and `user_id`. Its `exp` was three months out. The cloud API accepts it as
 `XX-Token` together with the headers `AnycubicCloud` already sends, so no
-exchange is needed. That matches the "236 长度" note in `scripts/README.md`.
-It exists only in the slicer's memory.
+exchange is needed. It exists only in the slicer's memory. The
+`anycubic-token` command finds it by shape (a 236-char `eyJ…` JWT) and
+validates it against the cloud, skipping the known-noise candidates (the
+~1195-char forum RS256 token above, and several other lengths that never
+validate).
 
 ## Why the memory is not readable
 
@@ -85,24 +88,22 @@ allow them.
 
 ### 3. Scan and validate
 
-The scanner lives in this repository. With a checkout:
+The scanner is part of the package: run `anycubic-token` from the environment
+the package is installed in (it needs `anycubic_mcp` for validation):
 
 ```sh
-~/.local/pipx/venvs/anycubic-mcp/bin/python scripts/scan_token_macos.py <pid> --validate --write
+anycubic-token <pid> --write
+# or, from a checkout:
+python -m anycubic_mcp.token_scan <pid> --write
 ```
 
-It needs `anycubic_mcp` for `--validate`, hence the interpreter of the venv the
-package is installed in. Without a checkout, download the single file from
-`scripts/scan_token_macos.py` in this repository first.
-
-The script reads the writable memory regions, ranks the token-shaped strings
-it finds and tries up to 15 of them against the cloud API. The accepted one is
-written to `~/.anycubic-mcp/session_token.txt` (mode 0600). It prints lengths
-and claim names only, never a token.
-
-Optional: before signing in, record what the logged-out process looks like
-(`--out before.json`), then pass `--exclude before.json` after signing in so
-that only new strings are tried.
+It reads the writable memory regions, ranks the token-shaped strings it finds
+(ASCII and UTF-16LE) and tries up to 12 candidates against the cloud API. The
+accepted one is written to `~/.anycubic-mcp/session_token.txt` (mode 0600). It
+prints lengths and claim names only, never a token. Useful flags:
+`--pid` to scan one process, `--list-printers` to print the printer ids and
+the `id = …` line for the config, `--no-validate` to skip cloud validation,
+`--show` to print the full token, `--json` for machine-readable output.
 
 ### 4. Configure and restart the server
 
@@ -112,7 +113,7 @@ that only new strings are tried.
 session_token_file = "session_token.txt"
 
 [printer]
-id = 0               # replace: /work/printer/printersStatus?printer_ids=0 lists yours
+id = 0               # replace: anycubic-token --list-printers lists yours
 
 [camera]
 enabled = false       # kx_cam.exe is Windows-only
@@ -122,9 +123,9 @@ kx_cam_exe = ""
 The server reads its config once at startup, so restart it afterwards (with
 the DSH MCP client: switch the `anycubic` entry off and on).
 
-`session_token_file` is honoured since the `config.py` fix that ships with this
-guide. Before it, `token_file` came back empty for every config and only the
-`ANYCUBIC_TOKEN` environment variable worked.
+`session_token_file` is honoured since the `config.py` fix that ships with
+this guide. Before it, `token_file` came back empty for every config and only
+the `ANYCUBIC_TOKEN` environment variable worked.
 
 ### 5. Clean up
 
@@ -150,17 +151,18 @@ three months out according to its `exp` claim, run the procedure again.
   `pipx inject --force anycubic-mcp "mcp<2"`.
 - The camera puller `kx_cam.exe` is Windows-only (MSVC and the Agora Windows
   SDK), so there is no camera or vision bed-check on macOS. `send_print_job`
-  then relies on the printer's clean-plate flag: tap `已清床` on the printer
-  before sending, or the precheck blocks the job.
+  then relies on the printer's clean-plate flag: tap `已清床` (bed cleaned) on
+  the printer before sending, or the precheck blocks the job.
 
 ## Troubleshooting
 
 | Symptom | Cause |
 | --- | --- |
 | `task_for_pid(...) -> 5` | You pointed at the stock app, or the copy kept the hardened runtime. Check the `flags` line. |
+| `no Anycubic app process found` | The copy is not running. Open the debug copy and re-run. |
 | `nothing found` | The copy is not signed in, or you scanned too early. Sign in, wait a few seconds, retry. |
-| `no candidate accepted` | Raise `--max-tries`, or scan with `--exclude` and a baseline taken while signed out. |
-| `no token` although the file exists | The server started before you wrote the file (restart it), or `config.py` predates the `rel()` fix. |
+| `candidates were found but none validated (10001)` | Signed-out noise, or the session was revoked. Sign in again and re-run. |
+| `no token` although the file exists | The server started before you wrote the file (restart it). |
 | `10001` after it used to work | The token expired or was revoked. Run the procedure again. |
 
 The DSH MCP client drops environment variables whose name contains `TOKEN`

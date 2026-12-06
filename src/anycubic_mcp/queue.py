@@ -1,58 +1,82 @@
-"""Local job queue (fallback when the cloud farm queue is unavailable/not desired).
+"""Local print queue.
 
-JSON file based: [{"id", "file", "slots", "status": pending|running|done|failed,
-                   "cloud_file_id", "note", "added_at"}]. The MCP exposes
-queue_add/list/remove/process; process() runs one iteration:
-  - head running + printer busy  -> waiting_print
-  - head running + finished      -> mark done, recurse to next pending
-  - head pending                 -> precheck -> upload -> start -> started
+Queued files are only sent after an operator confirms them, one at a time. A
+task stays at the head of the queue until the print has ended *and* the bed
+was confirmed clear, because the operator has to take the finished part off.
 """
 from __future__ import annotations
 
 import json
 import os
 import time
+from pathlib import Path
+
+PENDING = "pending"
+READY = "ready_confirm"
+RUNNING = "running"
+DONE = "done"
+FAILED = "failed"
+BLOCKED = "blocked"
+FINAL = (DONE, FAILED, "completed", "cancelled")
 
 
 class Queue:
-    def __init__(self, path: str):
-        self.path = path
-        if os.path.exists(path):
-            self.items = json.load(open(path, encoding="utf-8"))
-        else:
-            self.items = []
+    def __init__(self, path):
+        self.path = Path(path)
 
-    def _save(self):
-        with open(self.path, "w", encoding="utf-8") as f:
-            json.dump(self.items, f, ensure_ascii=False, indent=1)
+    def items(self) -> list[dict]:
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return []
+        return data if isinstance(data, list) else []
 
-    def add(self, file: str, slots: list[int], note: str = "") -> dict:
-        next_id = max((t["id"] for t in self.items), default=0) + 1
-        t = {"id": next_id, "file": file, "slots": slots, "status": "pending",
-             "cloud_file_id": None, "note": note,
-             "added_at": time.strftime("%m-%d %H:%M")}
-        self.items.append(t)
-        self._save()
-        return t
+    def _save(self, items: list[dict]) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_suffix(self.path.suffix + ".tmp")
+        tmp.write_text(json.dumps(items, ensure_ascii=False, indent=1), encoding="utf-8")
+        os.replace(tmp, self.path)
 
-    def remove(self, tid: int) -> bool:
-        before = len(self.items)
-        self.items = [t for t in self.items if t["id"] != tid]
-        self._save()
-        return len(self.items) < before
+    def add(self, file: str, slots, note: str = "", **extra) -> dict:
+        items = self.items()
+        item = {"id": max([x.get("id", 0) for x in items], default=0) + 1,
+                "file": str(file), "slots": [int(s) for s in slots], "note": note,
+                "status": PENDING, "cloud_file_id": None, "order": None,
+                "added_at": time.strftime("%Y-%m-%d %H:%M")}
+        item.update(extra)
+        items.append(item)
+        self._save(items)
+        return item
+
+    def get(self, qid: int) -> dict | None:
+        return next((x for x in self.items() if x.get("id") == int(qid)), None)
+
+    def remove(self, qid: int) -> bool:
+        items = self.items()
+        kept = [x for x in items if x.get("id") != int(qid)]
+        if len(kept) == len(items):
+            return False
+        self._save(kept)
+        return True
 
     def head(self) -> dict | None:
-        for t in self.items:
-            if t["status"] in ("pending", "running"):
-                return t
+        items = self.items()
+        return items[0] if items else None
+
+    def mark(self, qid: int, status: str, **extra) -> dict | None:
+        items = self.items()
+        for x in items:
+            if x.get("id") == int(qid):
+                x["status"] = status
+                x.update(extra)
+                self._save(items)
+                return x
         return None
 
-    def mark(self, tid: int, status: str, **extra):
-        for t in self.items:
-            if t["id"] == tid:
-                t["status"] = status
-                t.update(extra)
-        self._save()
+    def drop(self, qid: int) -> None:
+        items = self.items()
+        if items and items[0].get("id") == int(qid):
+            self._save(items[1:])
 
     def pending_ids(self) -> list[int]:
-        return [t["id"] for t in self.items if t["status"] == "pending"]
+        return [x["id"] for x in self.items() if x.get("status") == PENDING]

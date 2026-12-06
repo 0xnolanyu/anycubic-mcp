@@ -1,225 +1,266 @@
-"""Anycubic cloud API client — pure requests, zero third-party reverse-engineered deps.
+"""Client for the Anycubic Cloud workbench API.
 
-All algorithms and endpoints were reverse-engineered from the official
-Anycubic Slicer Next client (cloud_sdk_cpp.dll) and verified against the
-live cloud platform. See docs/reverse-engineering.md.
+Every request carries the signed ``Xx-*`` public headers. The request shapes in
+this module are the ones verified on a Kobra X: start orders go through
+``sendOrder`` with ``order_id = 1`` and an explicit ``ams_box_mapping`` whose
+``paint_index`` is the tool number, and the camera is opened with the web
+client header.
 """
 from __future__ import annotations
 
 import hashlib
-import json
 import time
 import uuid
+from pathlib import Path
 from typing import Any
 
 import requests
 
-BASE = "https://cloud-platform.anycubic.com/p/p/workbench/api"
-
-# Salts embedded in every official client binary (extractable via strings).
 SALT1 = "f9b3528877c94d5c9c5af32245db46ef"
 SALT2 = "0cf75926606049a3937f56b0373b99fb"
+APP_VERSION = "2.0.0.6"
+DEFAULT_BASE = "https://cloud-platform.anycubic.com/p/p/workbench/api"
 
-# Client version string mixed into the signature. Verified working: 2.0.0.6
-# (matches Anycubic Slicer Next 2.0.0.x). Bump when the platform rejects.
-CLIENT_VERSION = "2.0.0.6"
+ORDER_START_PRINT = 1
+ORDER_STOP_PRINT = 4
+ORDER_CAMERA_OPEN = "1001"
+ORDER_CAMERA_CLOSE = "1002"
+
+AUTH_EXPIRED_CODE = 10001
+SLOT_COUNT = 4
 
 
-def sign(ts_ms: str, nonce: str, version: str = CLIENT_VERSION) -> str:
-    """XX-Signature = uppercase-hex MD5(SALT1 + ts_ms + version + SALT2 + nonce + SALT1)."""
-    raw = f"{SALT1}{ts_ms}{version}{SALT2}{nonce}{SALT1}"
-    return hashlib.md5(raw.encode()).hexdigest().upper()
+def sign(ts: str, nonce: str, version: str = APP_VERSION) -> str:
+    """Signature of the public request headers."""
+    return hashlib.md5(f"{SALT1}{ts}{version}{SALT2}{nonce}{SALT1}".encode()).hexdigest().upper()
+
+
+class CloudError(RuntimeError):
+    """A cloud request failed."""
+
+
+class AuthExpired(CloudError):
+    """The session token is missing or expired."""
 
 
 class AnycubicCloud:
-    def __init__(self, token: str, base: str = BASE, version: str = CLIENT_VERSION):
-        self.token = token
-        self.base = base.rstrip("/")
-        self.version = version
-        self.s = requests.Session()
+    """Minimal synchronous client; one instance per token."""
 
-    # -- low level ---------------------------------------------------------
-    def _headers(self) -> dict[str, str]:
+    def __init__(self, token: str = "", *, printer_id: int = 0, base: str = DEFAULT_BASE,
+                 version: str = APP_VERSION, timeout: float = 120.0, session=None):
+        self.token = token or ""
+        self.printer_id = int(printer_id or 0)
+        self.base = (base or DEFAULT_BASE).rstrip("/")
+        self.version = version
+        self.timeout = timeout
+        self.session = session or requests.Session()
+
+    # -- plumbing ---------------------------------------------------------
+    def _headers(self, device: str = "pcf") -> dict:
         ts = str(int(time.time() * 1000))
         nonce = str(uuid.uuid4())
         return {
-            "XX-Token": self.token,
-            "XX-Nonce": nonce,
-            "XX-Timestamp": ts,
-            "XX-Signature": sign(ts, nonce, self.version),
-            "Xx-Device-Type": "pcf",
+            "Content-Type": "application/json",
+            "Xx-Device-Type": device,
             "Xx-Is-Cn": "1",
             "XX-Version": self.version,
+            "Xx-Nonce": nonce,
+            "Xx-Signature": sign(ts, nonce, self.version),
+            "Xx-Timestamp": ts,
+            "XX-Token": self.token,
             "XX-LANGUAGE": "zh-CN",
-            "Content-Type": "application/json",
         }
 
-    def call(self, method: str, path: str, *, params: dict | None = None,
-             json_body: Any = None, timeout: int = 120) -> dict:
-        r = self.s.request(method, self.base + path, params=params,
-                           json=json_body, headers=self._headers(), timeout=timeout)
-        r.raise_for_status()
-        return r.json()
+    headers = _headers
 
-    # -- auth --------------------------------------------------------------
-    @staticmethod
-    def login_with_access_token(access_token: str) -> str:
-        """Exchange the long-lived access token (from app memory/config) for a
-        session token accepted by /work/* endpoints."""
-        r = requests.post(BASE + "/v3/public/loginWithAccessToken",
-                          json={"access_token": access_token, "device_type": "web"},
-                          timeout=60)
-        r.raise_for_status()
-        j = r.json()
-        if j.get("code") != 1:
-            raise RuntimeError(f"login failed: {j.get('msg')}")
-        return j["data"]["token"]
+    def call(self, method: str, path: str, *, params=None, json_body=None,
+             device: str = "pcf", timeout: float | None = None) -> dict:
+        """Send a request and return the JSON body (raises on transport errors)."""
+        if not self.token:
+            raise AuthExpired("no session token: run `anycubic-token`, or set ANYCUBIC_TOKEN")
+        resp = self.session.request(method.upper(), self.base + path, headers=self._headers(device),
+                                    params=params, json=json_body, timeout=timeout or self.timeout)
+        try:
+            body = resp.json()
+        except ValueError:
+            raise CloudError(f"{method.upper()} {path}: HTTP {resp.status_code}, non-JSON reply "
+                             f"{resp.text[:120]!r}") from None
+        if resp.status_code >= 400:
+            raise CloudError(f"{method.upper()} {path}: HTTP {resp.status_code} {str(body)[:200]}")
+        if isinstance(body, dict) and body.get("code") == AUTH_EXPIRED_CODE:
+            raise AuthExpired(f"{path}: session token expired or invalid ({body.get('msg')})")
+        return body
 
-    # -- printers ----------------------------------------------------------
-    def printers_status(self, printer_ids: list[int]) -> list[dict]:
-        j = self.call("GET", f"/work/printer/printersStatus?printer_ids={','.join(map(str, printer_ids))}")
-        if j.get("code") != 1:
-            raise RuntimeError(f"printersStatus failed: {j.get('msg')}")
-        return j.get("data") or []
+    def data(self, resp: dict, path: str = "") -> Any:
+        """Return ``data`` of a successful reply or raise ``CloudError``."""
+        if not isinstance(resp, dict) or str(resp.get("code")) != "1":
+            code = resp.get("code") if isinstance(resp, dict) else None
+            msg = resp.get("msg") if isinstance(resp, dict) else resp
+            raise CloudError(f"{path}: code {code} {str(msg)[:200]}")
+        return resp.get("data")
 
-    # -- files / printing ---------------------------------------------------
-    def lock_storage_space(self, name: str, size: int) -> dict:
-        j = self.call("POST", "/v2/cloud_storage/lockStorageSpace", json_body={"name": name, "size": size})
-        if j.get("code") != 1:
-            raise RuntimeError(f"lock failed: {j.get('msg')}")
-        return j["data"]
+    def get(self, path: str, **params) -> Any:
+        params = {k: v for k, v in params.items() if v is not None}
+        return self.data(self.call("get", path, params=params or None), path)
 
-    def unlock_storage_space(self, lock_id: int) -> None:
-        self.call("POST", "/v2/cloud_storage/unlockStorageSpace", json_body={"id": lock_id})
+    def post(self, path: str, body: dict) -> Any:
+        return self.data(self.call("post", path, json_body=body), path)
 
-    def claim_upload(self, lock_id: int) -> int:
-        """newUploadFile: claim the uploaded object, returns cloud_file_id."""
-        j = self.call("POST", "/v2/profile/newUploadFile", json_body={"user_lock_space_id": lock_id})
-        if j.get("code") != 1:
-            raise RuntimeError(f"claim failed: {j.get('msg')}")
-        return j["data"]["id"]
+    # -- printer ----------------------------------------------------------
+    def printer_status(self) -> dict:
+        """Live status of the configured printer (empty dict when offline)."""
+        rows = self.get("/work/printer/printersStatus", printer_ids=self.printer_id) or []
+        if not rows:
+            return {}
+        d = rows[0]
+        par = d.get("parameter") or {}
+        return {
+            "is_printing": d.get("is_printing"),
+            "is_clean_plate": d.get("is_clean_plate"),
+            "ready_status": d.get("ready_status"),
+            "reason": d.get("reason"),
+            "nozzle_temp": par.get("curr_nozzle_temp"),
+            "bed_temp": par.get("curr_hotbed_temp"),
+            "print_count": d.get("print_count"),
+            "firmware": (d.get("version") or {}).get("firmware_version"),
+        }
 
+    def rack(self) -> list:
+        """Colours of the material slots as ``[r, g, b]`` triples, slot 1 first."""
+        rows = self.get("/work/printer/getPrinters", printer_id=self.printer_id) or []
+        if not rows:
+            return []
+        return [list(c[:3]) for c in (rows[0].get("color") or []) if isinstance(c, (list, tuple))][:SLOT_COUNT]
+
+    def rack_detail(self) -> dict:
+        """Per-slot colour, remaining material and type from the multi-colour box."""
+        return self.post("/v2/printer/getMultiColorBoxInfo", {"id": self.printer_id}) or {}
+
+    # -- history ----------------------------------------------------------
+    def print_history(self, page: int = 1, limit: int = 20) -> list:
+        return self.get("/v2/project/printHistory", page=page, limit=limit) or []
+
+    def projects(self, page: int = 1, limit: int = 20) -> list:
+        return self.get("/work/project/getProjects", page=page, limit=limit) or []
+
+    # -- upload -----------------------------------------------------------
     def upload_gcode(self, path: str) -> int:
-        """Full upload flow: lock -> OBS PUT -> claim -> unlock. Returns cloud_file_id."""
-        import os
-        size = os.path.getsize(path)
-        d = self.lock_storage_space(os.path.basename(path), size)
-        r = requests.put(d["preSignUrl"], data=open(path, "rb").read(),
-                         timeout=900, headers={"Content-Length": str(size)})
-        if r.status_code != 200:
-            raise RuntimeError(f"OBS PUT {r.status_code}")
-        fid = self.claim_upload(d["id"])
-        self.unlock_storage_space(d["id"])
-        return fid
+        """Upload a file to cloud storage and return its cloud file id."""
+        p = Path(path)
+        size = p.stat().st_size
+        lock = self.post("/v2/cloud_storage/lockStorageSpace", {"name": p.name, "size": size})
+        lock_id = lock["id"]
+        with open(p, "rb") as fh:
+            resp = requests.put(lock["preSignUrl"], data=fh, timeout=900,
+                                headers={"Content-Length": str(size)})
+        if resp.status_code != 200:
+            raise CloudError(f"storage upload failed: HTTP {resp.status_code} {resp.text[:120]!r}")
+        claim = self.post("/v2/profile/newUploadFile", {"user_lock_space_id": lock_id})
+        self.post("/v2/cloud_storage/unlockStorageSpace", {"id": lock_id})
+        fid = claim.get("id") if isinstance(claim, dict) else claim
+        if not fid:
+            raise CloudError("storage upload was not claimed: no file id in the reply")
+        return int(fid)
 
-    def send_order(self, printer_id: int, order_id: str, order_data: dict,
-                   ams_box_mapping: list[dict] | None = None) -> dict:
-        body: dict[str, Any] = {
-            "order_id": order_id,
-            "printer_id": printer_id,
-            "project_id": 0,
-            "order_data": order_data,
-        }
-        if ams_box_mapping:
-            body["ams_box_mapping"] = ams_box_mapping
-        j = self.call("POST", "/work/operation/sendOrder", json_body=body)
-        if j.get("code") != 1:
-            raise RuntimeError(f"sendOrder failed: {j.get('msg')}")
-        return j
+    def upload_status(self, file_id: int) -> dict:
+        return self.post("/work/index/getUploadStatus", {"id": int(file_id)}) or {}
 
-    def start_print(self, printer_id: int, cloud_file_id: int,
-                    ams_box_mapping: list[dict] | None = None,
-                    retries: int = 5, retry_wait_s: float = 3.0) -> dict:
-        """Start printing an uploaded cloud file. Retries on 'No slicer found'
-        (the platform indexes new uploads asynchronously)."""
-        order_data = {"file_id": cloud_file_id, "is_delete_file": 0}
-        last = None
-        for _ in range(retries):
-            try:
-                return self.send_order(printer_id, "1003", order_data, ams_box_mapping)
-            except RuntimeError as e:
-                if "No slicer" not in str(e):
-                    raise
-                last = e
-                time.sleep(retry_wait_s)
-        raise last  # type: ignore[misc]
+    def gcode_info(self, file_id: int) -> dict:
+        try:
+            return self.get("/work/gcode/infoFdm", id=file_id) or {}
+        except CloudError:
+            return {}
 
-    def cancel_print(self, printer_id: int) -> dict:
-        return self.send_order(printer_id, "1004", {})
-
-    # -- camera ------------------------------------------------------------
-    def camera_open(self, printer_id: int) -> dict:
-        """Request an Agora RTC stream session; returns shengwang params
-        (appid/channel/uid/token/encryption)."""
-        j = self.call("POST", "/work/operation/sendOrder",
-                      json_body={"order_id": "1001", "printer_id": printer_id,
-                                 "project_id": 0, "order_data": None})
-        if j.get("code") != 1:
-            raise RuntimeError(f"camera open failed: {j.get('msg')}")
-        return j.get("data") or {}
-
-    def camera_close(self, printer_id: int) -> dict:
-        return self.send_order(printer_id, "1002", {})
-
-    # -- history / projects --------------------------------------------------
-    def print_history(self, page: int = 1, limit: int = 20) -> list[dict]:
-        j = self.call("GET", f"/v2/project/printHistory?page={page}&limit={limit}")
-        if j.get("code") != 1:
-            raise RuntimeError(f"printHistory failed: {j.get('msg')}")
-        d = j.get("data")
-        if isinstance(d, dict):
-            return d.get("list") or []
-        return d or []
-
-    def projects(self) -> list[dict]:
-        j = self.call("GET", "/work/project/getProjects")
-        if j.get("code") != 1:
-            raise RuntimeError(f"getProjects failed: {j.get('msg')}")
-        return j.get("data") or []
-
-    # -- farm (cloud-native queue) -------------------------------------------
-    def farm_group_list(self, page: int = 1, limit: int = 10) -> list[dict]:
-        j = self.call("POST", "/farm/group/list", json_body={"page": page, "limit": limit})
-        if j.get("code") != 1:
-            raise RuntimeError(f"farm/group/list failed: {j.get('msg')}")
-        return j.get("data") or []
-
-    def farm_create_bulk_task(self, printer_ids: list[int], data: list[dict],
-                              is_start_print: int = 0, print_number: int = 1,
-                              work_project_group_id: int = 0) -> dict:
-        """Create a cloud-queued farm task. Body shape partially probed; full
-        field list documented in docs/reverse-engineering.md."""
-        j = self.call("POST", "/farm/printer/createBulkTask",
-                      json_body={"printer_ids": printer_ids, "data": data,
-                                 "is_start_print": is_start_print,
-                                 "print_number": print_number,
-                                 "work_project_group_id": work_project_group_id})
-        if j.get("code") != 1:
-            raise RuntimeError(f"createBulkTask failed: {j.get('msg')}")
-        return j.get("data") or {}
+    # -- orders -----------------------------------------------------------
+    def _send_order(self, order_id, body: dict, *, device: str = "pcf") -> str:
+        resp = self.call("post", "/work/operation/sendOrder", json_body=body, device=device)
+        msgid = (resp.get("data") or {}).get("msgid") if isinstance(resp, dict) else None
+        if str(resp.get("code")) != "1" or not msgid:
+            raise CloudError(f"sendOrder({order_id}) failed: code {resp.get('code')} {str(resp.get('msg'))[:150]}")
+        return str(msgid)
 
     @staticmethod
-    def farm_task_item(file_id: int, ams_box_mapping: list[dict] | None = None,
-                       evoke_from: str = "web", filetype: int = 1) -> dict:
-        """Draft data[] item for createBulkTask — keys from the client DLL's
-        string table (offsets 0x646b00-0x646fb0, see reverse-engineering.md);
-        exact live shape pending an on-line probe. Extra keys observed next to
-        the serializer: ai_detect, auto_leveling, vibration_compensation,
-        flow_calibration, dry_mode, camera_timelapse, task_settings,
-        project_type, project_ids, ams_info(use_ams, solt_color_material_match).
-        """
-        item = {"file_id": file_id, "filetype": filetype,
-                "evoke_from": evoke_from,
-                "ai_detect": False, "auto_leveling": True,
-                "vibration_compensation": True, "flow_calibration": False,
-                "dry_mode": False, "camera_timelapse": False}
-        if ams_box_mapping:
-            item["ams_info"] = {"use_ams": True,
-                                "ams_box_mapping": ams_box_mapping}
-        return item
+    def slot_mapping(slots0: list[int], colours: list, mats: list | None = None) -> list[dict]:
+        """Build ``ams_box_mapping``.
 
-    def farm_set_clean_plate(self, printer_id: int) -> dict:
-        j = self.call("POST", "/farm/printer/setCleanPlate", json_body={"printer_ids": [printer_id]})
-        if j.get("code") != 1:
-            raise RuntimeError(f"setCleanPlate failed: {j.get('msg')}")
-        return j.get("data") or {}
+        ``slots0[i]`` is the 0-based material slot used by tool ``i``. The
+        cloud aligns entries by ``paint_index == tool number`` and then reads
+        ``ams_index``; getting that wrong silently swaps colours.
+        """
+        slots = [int(s) for s in slots0[:SLOT_COUNT]]
+        for si in slots:
+            if not 0 <= si < SLOT_COUNT:
+                raise ValueError(f"slot index {si} out of range 0..{SLOT_COUNT - 1}")
+        if not colours or len(colours) < SLOT_COUNT:
+            raise CloudError("rack colours unavailable: cannot build ams_box_mapping")
+        mapping = []
+        if mats:
+            for x, mat in enumerate(mats):
+                if x >= len(slots):
+                    break
+                si = slots[x]
+                c = colours[si]
+                mapping.append({
+                    "ams_color": c, "ams_index": si,
+                    "filament_used": mat.get("filament_used", 1),
+                    "material_type": mat.get("material_type", "PLA"),
+                    "paint_color": c, "paint_index": mat.get("paint_index", x),
+                })
+        else:
+            for i, si in enumerate(slots):
+                mapping.append({
+                    "ams_color": colours[si], "ams_index": si, "filament_used": 1,
+                    "material_type": "PLA", "paint_color": colours[si], "paint_index": i,
+                })
+        return mapping
+
+    def start_print(self, file_id: int, slots0: list[int]) -> str:
+        """Start printing an uploaded cloud file; returns the cloud order id."""
+        fid = int(file_id)
+        for _ in range(10):
+            if self.upload_status(fid).get("status") == 1:
+                break
+            time.sleep(2)
+        mats = self.gcode_info(fid).get("slice_material_info_list") or []
+        mapping = self.slot_mapping(slots0, self.rack(), mats)
+        body = {
+            "order_id": ORDER_START_PRINT, "printer_id": self.printer_id, "project_id": 0,
+            "data": {
+                "filetype": 0, "file_key": "", "file_name": "",
+                "task_settings": {"ai_detect": 0, "camera_timelapse": 0},
+                "file_id": fid, "hollow_param": None, "is_delete_file": 0,
+                "matrix": "", "project_type": 1, "punching_param": None,
+                "slice_param": None, "slice_size": None, "template_id": 0,
+            },
+            "ams_info": {"ams_box_mapping": mapping, "use_ams": True},
+            "settings": None,
+        }
+        return self._send_order(ORDER_START_PRINT, body)
+
+    def stop_print(self, project_id: int) -> str:
+        """Send a stop order for a running cloud task.
+
+        Shape taken from the ``anycubic-cloud-mcp`` project control request.
+        Not exercised against a running print yet.
+        """
+        return self._send_order(ORDER_STOP_PRINT, {
+            "order_id": ORDER_STOP_PRINT, "printer_id": self.printer_id,
+            "project_id": int(project_id), "order_data": None, "ams_info": None, "settings": None,
+        })
+
+    # -- camera -----------------------------------------------------------
+    def camera_open(self) -> dict:
+        """Open the camera stream; returns the Agora connection details."""
+        resp = self.call("post", "/work/operation/sendOrder", device="web",
+                         json_body={"order_id": ORDER_CAMERA_OPEN, "printer_id": self.printer_id}, timeout=30)
+        sw = (resp.get("data") or {}).get("shengwang") or {}
+        if not sw:
+            raise CloudError(f"camera open failed: code {resp.get('code')} {str(resp.get('msg'))[:120]}")
+        return sw
+
+    def camera_close(self) -> None:
+        try:
+            self.call("post", "/work/operation/sendOrder", device="web",
+                      json_body={"order_id": ORDER_CAMERA_CLOSE, "printer_id": self.printer_id}, timeout=30)
+        except Exception:
+            pass

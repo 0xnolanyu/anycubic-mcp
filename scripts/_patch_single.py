@@ -1,5 +1,5 @@
-"""把 3mf 压成单挤出机单色：model_settings 里所有 extruder -> 1，project_settings 只留 1 个 filament。
-用法: python _patch_single.py <src.3mf> <dst.3mf> <hex>
+"""Collapse a 3mf to a single extruder and single colour: every extruder in model_settings -> 1, project_settings keeps one filament.
+Usage: python _patch_single.py <src.3mf> <dst.3mf> <hex>
 """
 import json, re, sys, zipfile
 

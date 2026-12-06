@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""单工程多单切片器（茄子忍者事故后重写）
+"""Slice selected parts of one 3MF project into per-job G-code (rewritten after the 茄子忍者 job accident).
 
-关键修复：
-1) /objects 已不再返回 config.extruder（2026-11-22 实测）→ 原 slice_model 的 ext 映射全部失效，
-   改为按 size 显式 PUT /objects/{id}/config {"extruder": T}（T 为 1 基，T0 → 1）。
-2) 3mf 被 strip 掉 before_layer_change_gcode 后，KX 预设缺少 G92 E0 → validate 报
-   「相对挤出机寻址要求在每层重置挤出机位置」，slice 永远 valid=False（API 表现为 409 job_running）。
-   → 打开工程后必须先 PUT before_layer_change_gcode="G92 E0"。
+Key fixes:
+1) /objects no longer returns config.extruder (verified 2026-11-22) -> the ext mapping in the old slice_model no longer works,
+   so extruders are now set explicitly with PUT /objects/{id}/config {"extruder": T}, matched by size (T is 1-based, T0 -> 1).
+2) Once the 3mf is stripped of before_layer_change_gcode, the KX preset lacks G92 E0, so validate reports
+   「相对挤出机寻址要求在每层重置挤出机位置」 ("relative extruder addressing requires the extruder position to be reset at every layer") and slice never becomes valid=True (surfacing as 409 job_running on the API).
+   -> after opening the project, PUT before_layer_change_gcode="G92 E0" first.
 
-用法：
-  python slice_job.py <job名> <src.3mf> <job.json> [--out xxx.gcode]
+Usage:
+  python slice_job.py <job_name> <src.3mf> <job.json> [--out xxx.gcode]
 job.json:
   {"colors": ["#FFFFFF","#161616"], "slots": [0,1],
    "objects": [{"size": [54.8, 23.8], "T": 1}, {"size": [21.3, 5.1], "T": 2}]}
@@ -24,7 +24,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 WS = os.path.abspath(os.environ.get("KX_WS") or os.path.join(os.path.dirname(HERE), ".."))
 TMPDIR = os.path.abspath(os.environ.get("KX_TMP") or os.path.join(WS, "_tmp3d"))
 os.makedirs(TMPDIR, exist_ok=True)
-OUTDIR = os.path.join(WS, "00_待打印")
+OUTDIR = os.path.join(WS, "00_待打印")   # real queue folder name on disk, kept as-is
 NF = {"X-Api-Token": os.environ.get("ORCA_API_TOKEN", ""), "Content-Type": "application/json"}
 B = os.environ.get("ORCA_API", "http://127.0.0.1:13130/api/v1")
 TOL = 0.8
@@ -56,14 +56,14 @@ def select_presets():
         r = api("PUT", "/preset", json={"type": t, "name": name}, timeout=120)
         print(f"[preset] {t} {r.status_code} {r.text[:120]}")
         if r.status_code != 200:
-            sys.exit(f"预设切换失败: {t} {name}")
+            sys.exit(f"preset switch failed: {t} {name}")
 
 
 def strip_3mf(src, dst):
     sys.path.insert(0, HERE)
     import strip_3mf as s3
     s3.strip(src, dst)
-    # 关键：plate 级元数据 print_sequence=by layer 会压过 PUT /config，必须静态改成 by object
+    # Critical: plate-level metadata print_sequence=by layer overrides PUT /config; rewrite it to by object statically
     import slice_model as sm
     sm.patch_plate_sequence(dst)
     print("[plate] print_sequence -> by object")
@@ -74,7 +74,7 @@ def list_objects():
 
 
 def cur_offset(oid):
-    """每次排版前重新读当前 offset，避免用旧值做相对位移把件推到床外。"""
+    """Re-read the current offset before every placement, so a stale value cannot push a part off the bed with a relative move."""
     for o in list_objects():
         if o["id"] == oid:
             return o["transform"]["offset"]
@@ -88,7 +88,7 @@ def put_at(oid, x, y):
 
 
 def pack(objs, gap=80.0, bed=255.0, margin=float(__import__("os").environ.get("PACK_MARGIN", 25.0))):
-    """货架排版：一列一列往下堆，列宽 = 该列最宽件，列间留 gap。"""
+    """Shelf packing: fill one column after another; column width = its widest part, gap between columns."""
     cols = []
     for o in objs:
         w, h = o["size_mm"][0], o["size_mm"][1]
@@ -106,7 +106,7 @@ def pack(objs, gap=80.0, bed=255.0, margin=float(__import__("os").environ.get("P
         if cols:
             x0 = cols[-1]["x0"] + cols[-1]["maxw"] + gap
             if x0 + w > bed - margin:
-                raise SystemExit(f"排版放不下: 第 {len(cols)+1} 列 x0={x0:.1f} w={w:.1f}")
+                raise SystemExit(f"layout does not fit: column {len(cols)+1} x0={x0:.1f} w={w:.1f}")
         else:
             x0 = margin
         cols.append({"x0": x0, "maxw": w, "items": [(w, h)]})
@@ -129,13 +129,13 @@ def main():
     clean = os.path.join(TMPDIR, f"{name}_clean.3mf")
     strip_3mf(src, clean)
     if not wait_api():
-        sys.exit("Orca API 未就绪")
+        sys.exit("Orca API not ready")
     r = api("POST", "/project/open", json={"path": clean, "if_unsaved": "discard"}, timeout=240)
     print("[open]", r.status_code, r.text[:160])
     if r.status_code != 200:
-        sys.exit("打开工程失败")
+        sys.exit("failed to open project")
     select_presets()
-    # 关键修复：补 G92 E0，否则 validate 永远不过
+    # Key fix: inject G92 E0, otherwise validate never passes
     rc = api("PUT", "/config", json={"before_layer_change_gcode": "G92 E0\n"}, timeout=60)
     print("[fix] before_layer_change_gcode", rc.status_code, rc.text[:100])
 
@@ -155,12 +155,12 @@ def main():
         else:
             keep_ids.append((o, hit))
     if len(keep_ids) != len(want):
-        sys.exit(f"保留件数不符: 期望 {len(want)} 实得 {len(keep_ids)}")
+        sys.exit(f"kept-part count mismatch: expected {len(want)}, got {len(keep_ids)}")
 
     for o, e in keep_ids:
         api("POST", f"/objects/{o['id']}/plate", json={"plate": 0}, timeout=60)
     pack([o for o, _ in keep_ids])
-    # 必须把"当前板"切到 0，否则 slice 报 plate cannot be sliced (object outside bed or invalid state)
+    # The "current plate" must be switched to 0, otherwise slice fails with: plate cannot be sliced (object outside bed or invalid state)
     r = api("POST", "/plates/0/select", timeout=30)
     print("[plate] select 0", r.status_code)
     for o, e in keep_ids:
@@ -186,17 +186,17 @@ def main():
     rc = api("PUT", "/config", json=body, timeout=120)
     print("[config]", rc.status_code, rc.text[:200])
     if rc.status_code != 200:
-        sys.exit("配置下发失败")
+        sys.exit("failed to apply config")
 
     for attempt in range(6):
         r = api("POST", "/slice", json={"plate": 0}, timeout=300)
         print(f"[slice] try{attempt} {r.status_code} {r.text[:100]}")
         if r.status_code == 422 and attempt == 0:
-            # 摆放被 Orca 判为越界/非法时，交给 Orca 自己的 arrange 重排一次再切
+            # If Orca judged the layout out-of-bounds/invalid, let Orca's own arrange re-lay it out once, then slice again
             api("POST", "/arrange", json={"started": True}, timeout=120)
             time.sleep(20)
             api("POST", "/plates/0/select", timeout=30)
-            print("[arrange] 兜底重排完成")
+            print("[arrange] fallback re-arrange done")
             continue
         ok = False
         for _ in range(60):
@@ -207,18 +207,18 @@ def main():
             time.sleep(4)
         if ok:
             break
-        # 读 Orca 的 validate 错误（GUI 日志）
+        # Read Orca's validate error (GUI log)
     else:
-        sys.exit("切片未成功")
+        sys.exit("slicing did not succeed")
 
     r = api("GET", "/gcode?plate=0", timeout=180)
     if r.status_code != 200:
-        sys.exit(f"取 gcode 失败 {r.status_code} {r.text[:120]}")
+        sys.exit(f"gcode fetch failed {r.status_code} {r.text[:120]}")
     out = os.path.abspath(out or os.path.join(os.path.dirname(HERE), "00_待打印", f"{name}.gcode"))
     open(out, "wb").write(r.content)
     print(f"[gcode] {out} {len(r.content)} bytes")
 
-    # —— 自检：逐对象 T 与色表 ——
+    # ---- self-check: per-object T commands vs the colour table ----
     txt = r.content.decode("utf-8", errors="ignore")
     col = re.search(r"; filament_colour = ([^\n]*)", txt)
     seq = re.search(r"; print_sequence = ([^\n]*)", txt)
@@ -231,9 +231,9 @@ def main():
     print(f"[check] filament_colour={col.group(1) if col else None}")
     print(f"[check] objects={ {k: round(v, 2) for k, v in zs.items()} }")
     if seq is None or seq.group(1).strip() != "by object":
-        print("[check] !! 不是 by object")
+        print("[check] !! print_sequence is not 'by object'")
     if len(tcmds) != len(want):
-        print(f"[check] !! T 命令数 {len(tcmds)} != 件数 {len(want)}")
+        print(f"[check] !! T-command count {len(tcmds)} != part count {len(want)}")
 
     import colour_map as _cm
     _gp = _cm.parse_gcode(out)
@@ -241,7 +241,7 @@ def main():
     for _n, _ts in _gp["objects"].items():
         if _ts:
             _tab[_n] = {"hex": _gp["filament_colour"][_ts[0]], "T": _ts[0]}
-    side = {"objects": _tab, "colors": _gp["filament_colour"], "slots": slots, "source": "切片时指定"}
+    side = {"objects": _tab, "colors": _gp["filament_colour"], "slots": slots, "source": "specified at slice time"}  # informational only: colour_map.gate reads just "objects"
     json.dump(side, open(out + ".colourmap.json", "w", encoding="utf-8"), ensure_ascii=False, indent=1)
     print("[path]", out)
 

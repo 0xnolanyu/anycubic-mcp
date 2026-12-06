@@ -1,27 +1,37 @@
 # -*- coding: utf-8 -*-
-"""换料横扫模型标定：拉全量云端打印历史 + 逐个多色逐件档回放「换料瞬间喷嘴位置」，
-算每次换料「向左横扫路径上最高的已打件」相对喷嘴高度的差 req = h_j - z_at_T。
-  打完(finished 100%) 且 req>0.4  → 说明固件换料前有抬升 LIFT ≥ req
-  中途停掉(stopped)   且 req>0.4  → 若是撞停，则 LIFT < req
-用法: python _fc_calib.py            (拉历史 + 标定, 结果写 _tmp3d/fc_calib.json)
+"""Tool-change sweep model calibration: pull the full cloud print history and, for every archived multi-colour by-object job,
+replay the nozzle position at the moment of each tool change and compute req = h_j - z_at_T: how far the tallest already-printed
+part on the leftward sweep path rises above the nozzle.  finished(100%) & req>0.4  -> the firmware lifts before a tool change (LIFT >= req);
+stopped midway   & req>0.4  -> if it stopped by crashing, then LIFT < req.
+Usage: python fc_calib.py            (pull history + calibrate; results are written to _tmp3d/fc_calib.json)
 """
 import glob, io, json, os, re, sys, time
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-WS = os.environ.get("KX_WS") or os.getcwd()   # 工作区根（含 01_打印记录/ 00_待打印/ _tmp3d/）
+WS = os.environ.get("KX_WS") or os.getcwd()   # workspace root (holds 01_打印记录/ 00_待打印/ _tmp3d/)
 import print_gate as pg
 
 TMP = os.path.join(WS, "_tmp3d")
-R_BAND = 20.0      # 喷嘴两侧各 20mm 内的件视为在这条 Y 带上（打印头宽度余量）
+R_BAND = 20.0      # parts within 20mm on either side of the nozzle count as being on this Y band (print-head width margin)
+
+
+def _cloud():
+    """Cloud client from the installed anycubic-mcp package (config: ~/.anycubic-mcp/config.toml)."""
+    src = os.path.join(os.path.dirname(HERE), "src")
+    if os.path.isdir(src):
+        sys.path.insert(0, src)
+    from anycubic_mcp import cloud as _cloud, config as _config
+    cfg = _config.load()
+    return _cloud.AnycubicCloud(cfg["token"], printer_id=int(cfg["printer_id"]))
 
 
 def pull_history():
-    import kx_mcp_server as k
+    cl = _cloud()
     rows = []
     for page in (1, 2, 3, 4):
         try:
-            h = k._api("get", "/v2/project/printHistory", params={"page": page, "limit": "50"}).get("data") or []
+            h = cl.call("get", "/v2/project/printHistory", params={"page": page, "limit": "50"}).get("data") or []
         except Exception as e:
             print("history page %d err: %s" % (page, str(e)[:120])); break
         if not h:
@@ -48,18 +58,18 @@ def local_index():
 
 
 def norm(name):
-    """去掉云端加的后缀：(3) / .gcode.gcode / _单件 之类不动。"""
+    """Strip suffixes the cloud adds: (3) / .gcode.gcode. Suffixes like _单件 are left untouched."""
     n = (name or "").strip()
     if not n.endswith(".gcode"):
-        n += ".gcode"                      # 云端历史名不带后缀
-    n = re.sub(r"\(\d+\)(?=\.gcode$)", "", n)   # 去掉重传后缀 (3)
+        n += ".gcode"                      # cloud history names come without the extension
+    n = re.sub(r"\(\d+\)(?=\.gcode$)", "", n)   # strip the re-upload suffix (3)
     if n.endswith(".gcode.gcode"):
         n = n[:-6]
     return n
 
 
 def replay(path):
-    """返回 objs(打印顺序) 与每次换料瞬间的喷嘴坐标。"""
+    """Return objs (print order) and the nozzle coordinates at the moment of each tool change."""
     p = pg.parse_gcode(path)
     objs = list(p["objs"].values())
     seq = p["header"].get("print_sequence", "")
@@ -91,15 +101,15 @@ def replay(path):
     for n, i in enumerate(changes):
         st = tstates[n + 1] if len(tstates) > n + 1 else {"t": None, "x": None, "y": None, "z": None}
         if st["t"] != objs[i + 1]["t"] or st["y"] is None or st["z"] is None:
-            res.append({"after": objs[i]["name"], "error": "T/坐标对不上 t=%s" % st["t"]})
+            res.append({"after": objs[i]["name"], "error": "T/coordinates mismatch t=%s" % st["t"]})
             continue
         req, who = -9e9, None
         for j in range(i + 1):
             oj = objs[j]
             if oj["ymax"] + R_BAND < st["y"] or oj["ymin"] - R_BAND > st["y"]:
-                continue                       # 不在这条扫描线上
+                continue                       # not on this scan line
             if oj["xmin"] > st["x"]:
-                continue                       # 在起点右边
+                continue                       # to the right of the start point
             d = oj["zmax"] - st["z"]
             if d > req:
                 req, who = d, oj["name"]
@@ -110,7 +120,7 @@ def replay(path):
 
 if __name__ == "__main__":
     hist = pull_history()
-    print("云端历史 %d 条" % len(hist))
+    print("cloud history: %d entries" % len(hist))
     idx = local_index()
     stat = {"finished_ok": 0, "finished_req": [], "stopped_req": [], "nomatch": 0}
     rows = []
@@ -128,7 +138,7 @@ if __name__ == "__main__":
             continue
         reqs = [c["req"] for c in r["changes"] if c.get("req") is not None and c["req"] > 0.4]
         worst = max(reqs) if reqs else None
-        done = (h["status"] in (2, "2"))          # print_status 2=打完 3=中途停（本接口不回 progress）
+        done = (h["status"] in (2, "2"))          # print_status 2=finished, 3=stopped midway (this endpoint returns no progress)
         key = "finished_req" if done else "stopped_req"
         if worst is None:
             if done:
@@ -139,11 +149,11 @@ if __name__ == "__main__":
                      "done": done, "worst_req": worst, "changes": r["changes"]})
     io.open(os.path.join(TMP, "fc_calib.json"), "w", encoding="utf-8").write(json.dumps(rows, ensure_ascii=False, indent=1))
     for r in rows:
-        flag = "打完" if r["done"] else "停/%s%%" % r["progress"]
-        det = "; ".join("%s后 z=%.2f y=%.0f 需抬升=%s(%s)" % (c["after"][:12], c["z"], c["y"], c["req"], (c["who"] or "")[:10])
+        flag = "done" if r["done"] else "stop/%s%%" % r["progress"]
+        det = "; ".join("after %s z=%.2f y=%.0f need-lift=%s(%s)" % (c["after"][:12], c["z"], c["y"], c["req"], (c["who"] or "")[:10])
                         for c in r["changes"] if "error" not in c)
-        print("%-3s %-50s %s → %s | %s" % (flag, r["name"][:50], r["start"], r["end"], det))
-    print("\n打完且无需抬升的单数:", stat["finished_ok"])
-    print("打完但模型要求抬升(→ LIFT 下界):", sorted(stat["finished_req"]))
-    print("中途停且模型要求抬升(→ 若是撞停则 LIFT 上界):", sorted(stat["stopped_req"]))
-    print("历史里找不到本地 gcode 的条数:", stat["nomatch"])
+        print("%-3s %-50s %s -> %s | %s" % (flag, r["name"][:50], r["start"], r["end"], det))
+    print("\nfinished with no lift required, job count:", stat["finished_ok"])
+    print("finished but the model required a lift (-> lower bound on LIFT):", sorted(stat["finished_req"]))
+    print("stopped midway and the model required a lift (-> upper bound on LIFT if it was a crash stop):", sorted(stat["stopped_req"]))
+    print("history entries with no local gcode found:", stat["nomatch"])

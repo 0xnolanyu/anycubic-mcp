@@ -1,17 +1,25 @@
 [project]
 name = "anycubic-mcp"
-version = "0.1.0"
-description = "Unofficial Anycubic cloud 3D printer MCP server: send print jobs, camera vision bed-check, cloud queue, print history"
+version = "0.2.0"
+description = "Unofficial Anycubic cloud 3D-printer MCP server with crash-prevention gates: send print jobs, camera vision bed-check, colour/slot alignment, G-code safety checks, queue, print history"
 readme = "README.md"
 requires-python = ">=3.11"
-license = { text = "MIT" }
+license = "MIT"
+license-files = ["LICENSE"]
 authors = [{ name = "anycubic-mcp contributors" }]
-keywords = ["anycubic", "kobra", "3d-printing", "mcp", "model-context-protocol", "cloud", "camera"]
+keywords = ["anycubic", "kobra", "kobra-x", "3d-printing", "mcp", "model-context-protocol", "cloud", "camera",
+            "dsh", "deepseek-harness", "dsh-plugin", "ace", "multicolor"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
     "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: MacOS",
+    "Topic :: Scientific/Engineering :: Visualization",
 ]
 dependencies = [
     # server.py imports mcp.server.fastmcp.FastMCP, which mcp 2.x removed
@@ -23,9 +31,14 @@ dependencies = [
 [project.scripts]
 anycubic-mcp = "anycubic_mcp.server:main"
 anycubic-setup = "anycubic_mcp.setup:main"
+anycubic-token = "anycubic_mcp.token_scan:main"
+anycubic-gate = "anycubic_mcp.print_gate:main"
+anycubic-colour = "anycubic_mcp.colour_map:main"
 
 [project.urls]
-Homepage = "https://github.com/USER/anycubic-mcp"
+Homepage = "https://github.com/0xnolanyu/anycubic-mcp"
+Issues = "https://github.com/0xnolanyu/anycubic-mcp/issues"
+Changelog = "https://github.com/0xnolanyu/anycubic-mcp/blob/main/CHANGELOG.md"
 
 [build-system]
 requires = ["hatchling"]

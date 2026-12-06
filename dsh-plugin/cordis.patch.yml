@@ -1,0 +1,33 @@
+# dsh-anycubic-mcp: a configuration-only DeepSeek Harness bundle.
+#
+# Row 1 ships the kx-print-pipeline skill (how to slice multi-colour jobs and
+# send them without crashes or colour mix-ups). It is active as soon as the
+# bundle is installed.
+#
+# Row 2 is the MCP bridge to the `anycubic-mcp` Python server. It is shipped
+# disabled: that server must be installed and set up first
+# (https://github.com/0xnolanyu/anycubic-mcp). Turn the row on in Plugins once
+# `anycubic-mcp --help` works in a terminal; its tools then appear as
+# mcp__anycubic__<tool> in new sessions.
+- insert:
+    - id: dsh-anycubic-mcp-skill
+      name: '@deepseek-ai/dsh-skill-filesystem'
+      config:
+        providerName: anycubic-print
+        includeDefaultRoots: true
+        bundledSkillDir: !!js process.getBuiltinModule('node:path').join(process.getBuiltinModule('node:path').dirname(process.getBuiltinModule('node:module').createRequire(baseUrl).resolve('dsh-anycubic-mcp/package.json')), 'skills')
+    - id: dsh-anycubic-mcp-bridge
+      name: '@deepseek-ai/dsh-mcp-client'
+      disabled: true
+      config:
+        serverName: anycubic
+        transport: stdio
+        command: anycubic-mcp
+        args: []
+        toolCallTimeoutMs: 120000
+        failOnStartupError: false
+        reconnect:
+          enabled: true
+          initialDelayMs: 500
+          maxDelayMs: 30000
+          maxAttempts: 10

@@ -1,5 +1,5 @@
-"""从 3mf 的 project_settings.config 里剔除「自带脚本/G-code/连接」类键，生成可被 Remote API 打开的副本。
-用法: python strip_3mf.py <src.3mf> <dst.3mf>
+"""Remove the "embedded script / G-code / printer-connection" keys from a 3mf's project_settings.config, producing a copy the Remote API will open.
+Usage: python strip_3mf.py <src.3mf> <dst.3mf>
 """
 import json, os, sys, zipfile
 
@@ -24,8 +24,8 @@ def strip(src: str, dst: str, extra=None) -> dict:
                 if k in cfg:
                     cfg.pop(k)
                     removed.append(k)
-            # 动态补扫：任何 *_gcode 脚本键（如 wrapping_detection_gcode）都会触发远端 API 的
-            # blocked_by_remote_api_policy，值非空即剔除（空值不拦，留着无害）
+            # Dynamic sweep: any *_gcode script key (e.g. wrapping_detection_gcode) triggers the remote API's
+            # blocked_by_remote_api_policy; drop it whenever its value is non-empty (empty values are not blocked and are harmless to keep)
             for k, v in list(cfg.items()):
                 if k.endswith("_gcode") and isinstance(v, str) and v.strip() and k not in removed:
                     cfg.pop(k)

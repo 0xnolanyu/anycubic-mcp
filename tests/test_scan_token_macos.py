@@ -5,11 +5,9 @@ import sys
 
 import pytest
 
-sys.path.insert(0, str(pathlib.Path(__file__).parent.parent / "scripts"))
+sys.path.insert(0, str(pathlib.Path(__file__).parent.parent / "src"))
 
-pytestmark = pytest.mark.skipif(sys.platform != "darwin", reason="uses the Mach task APIs")
-
-import scan_token_macos as stm  # noqa: E402
+from anycubic_mcp import token_scan as stm  # noqa: E402
 
 
 def _b64(obj: dict) -> str:
@@ -61,12 +59,13 @@ def time_local(epoch: int) -> str:
     return time.strftime("%Y-%m-%d", time.localtime(epoch))
 
 
+@pytest.mark.skipif(sys.platform != "darwin", reason="uses the Mach task APIs")
 def test_scan_reads_this_process_and_finds_the_planted_token():
     """End-to-end: enumerate our own regions through the Mach API and find a token."""
     planted = bytearray(b"pad" * 4096 + SESSION.encode() + b"tail")
     libc = stm._libc()
     task = ctypes.c_uint32.in_dll(libc, "mach_task_self_").value
-    hits, stats = stm.scan(task, libc, jwt_only=True)
+    hits, stats = stm.scan_task(task, libc, jwt_only=True)
     assert stats["rw_regions"] > 0 and stats["bytes"] > 0
     assert hits[SESSION]["jwt"] >= 1
     assert len(planted) > 0  # keep the buffer alive until the scan is done

@@ -1,0 +1,36 @@
+{
+  "name": "dsh-anycubic-mcp",
+  "version": "0.2.0",
+  "description": "DeepSeek Harness plugin bundle for anycubic-mcp: the kx-print-pipeline skill plus an MCP bridge to an Anycubic cloud 3D printer",
+  "type": "module",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/0xnolanyu/anycubic-mcp.git",
+    "directory": "dsh-plugin"
+  },
+  "bugs": { "url": "https://github.com/0xnolanyu/anycubic-mcp/issues" },
+  "homepage": "https://github.com/0xnolanyu/anycubic-mcp/tree/main/dsh-plugin#readme",
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "anycubic",
+    "kobra",
+    "mcp",
+    "model-context-protocol",
+    "3d-printing"
+  ],
+  "engines": { "node": ">=22.19.0" },
+  "exports": {
+    "./package.json": "./package.json",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": ["cordis.patch.yml", "skills", "locale/*.json", "icon.svg", "README.md", "LICENSE"],
+  "scripts": {
+    "sync-skill": "node scripts/sync-skill.mjs",
+    "prepack": "node scripts/sync-skill.mjs"
+  },
+  "dsh": { "bundle": { "patch": "./cordis.patch.yml" } }
+}

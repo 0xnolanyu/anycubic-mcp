@@ -1,96 +1,146 @@
-"""Safety precheck chain — the gates that must pass before sending any job.
-
-1. busy      : server-side is_printing == 2 (or reason mentions a task) -> block
-2. vision    : camera frame + VisionChecker -> true (bed clear) = authoritative pass
-3. fallback  : is_clean_plate == 1 passes only when vision itself failed (cam/net down)
-4. history   : duplicate guard (same filename already finished -> block; stopped -> allow)
-
-Force/override is only allowed via explicit user consent flags.
-Every block carries a Chinese `action` hint (what to do next).
-"""
+"""Checks that protect the printer: has this file been printed, is the machine
+free, and is the bed empty."""
 from __future__ import annotations
 
+import json
 import re
-from pathlib import Path
+import time
 
-from .cloud import AnycubicCloud
-
-_ACTIONS = {
-    "busy": "等当前任务完成后再发，或用 queue_add 排队等待",
-    "vision": "床面检测到物体：取走成品后重试；确认床已空可用 force=True（用户明确同意）",
-    "vision_down": "视觉服务不可用：重启拉流器或确认床空后 force=True",
-    "clean_plate": "在打印机屏幕点『已清床』，或配置视觉（anycubic-setup）",
-    "dup": "同名文件已打印过（>=95%）：确认要重打用 force=True，否则换文件名",
-    "status": "打印机离线：检查网络与云连接",
-}
+# The cloud reports busy state in a localized sentence; this word appears in it.
+BUSY_REASON_MARK = "任务"
+# A different suffix must not sneak a file past the duplicate check.
+_MODIFIERS = re.compile(r"(已修版|修正版|已修|修正|_final|_fixed)", re.I)
+_REUPLOAD = re.compile(r"\s*\(\d+\)$")
 
 
-class PrecheckBlocked(RuntimeError):
-    def __init__(self, stage: str, msg: str, vision: dict | None = None):
-        super().__init__(f"[{stage}] {msg}")
-        self.stage = stage
-        self.vision = vision
-        self.action = _ACTIONS.get(stage, "检查后重试")
+def normalise_name(name: str) -> str:
+    """File name without extension, re-upload counter and revision words."""
+    n = (name or "").replace("\\", "/").rsplit("/", 1)[-1]
+    n = re.sub(r"\.gcode$", "", n, flags=re.I)
+    n = _REUPLOAD.sub("", n)
+    n = _MODIFIERS.sub("", n)
+    return re.sub(r"_+", "_", n).strip("_").strip().lower()
 
 
-def precheck(cloud: AnycubicCloud, printer_id: int, vision,
-             frame_path: str | None, *, skip_vision: bool = False,
-             force: bool = False) -> dict:
-    """Returns {'ok': True, 'msg': ...} or raises PrecheckBlocked."""
-    if force:
-        return {"ok": True, "msg": "force: checks skipped (user consented)"}
-
-    printers = cloud.printers_status([printer_id])
-    if not printers:
-        raise PrecheckBlocked("status", "printer not found / offline")
-    d = printers[0]
-    if d.get("is_printing") == 2 or "任务" in (d.get("reason") or ""):
-        raise PrecheckBlocked("busy", f"printer busy: {d.get('reason') or ''}")
-
-    if vision is not None and frame_path is not None and not skip_vision:
-        try:
-            v = vision.check(frame_path)
-            if v["bed_clear"] is False:
-                raise PrecheckBlocked("vision", f"object on bed: {v.get('desc','')[:150]}", v)
-            return {"ok": True, "msg": "precheck passed (vision confirmed empty bed)", "vision": v}
-        except PrecheckBlocked:
-            raise
-        except Exception as e:  # vision infra down -> server flag fallback
-            if d.get("is_clean_plate") in (1, "1"):
-                return {"ok": True, "msg": f"vision failed ({e}); passed via server clean-plate flag"}
-            raise PrecheckBlocked("vision_down", f"vision failed and is_clean_plate=0: {e}")
-
-    # no vision configured
-    if d.get("is_clean_plate") not in (1, "1"):
-        raise PrecheckBlocked("clean_plate", "is_clean_plate=0 and no vision available; "
-                            "confirm the bed is empty or configure vision")
-    return {"ok": True, "msg": "precheck passed (server clean-plate flag)"}
+def _fmt(epoch) -> str | None:
+    return time.strftime("%Y-%m-%d %H:%M", time.localtime(epoch)) if epoch else None
 
 
-def _norm(name: str) -> str:
-    """Lowercase + strip .gcode + strip trailing (1)/(2) copy suffixes."""
-    n = name.strip().lower()
-    n = re.sub(r"\.gcode$", "", n)
-    return re.sub(r"\s*\(\d+\)$", "", n).strip()
+def history_rows(cloud, page: int = 1, limit: int = 20) -> list[dict]:
+    """Cloud print history joined with the live state of each task.
 
-
-def dup_check(cloud: AnycubicCloud, file: str, printer_id: int) -> dict:
-    """Block re-sending a file whose name already finished 100% (11-13 incident).
-
-    A 'stoped' entry means it needs a resend -> allow.
+    ``print_status`` (2 finished, 3 stopped) is authoritative for the outcome;
+    ``state``/``progress`` come from the printer's last device message and are
+    ``None`` for older tasks.
     """
-    want = _norm(Path(file).name)
-    if not want:
-        return {"ok": True, "msg": "no filename"}
-    for h in cloud.print_history(1, 10):
-        got = _norm(str(h.get("gcode_name") or ""))
-        if got != want:
+    by_task: dict[str, dict] = {}
+    for proj in cloud.projects(page, limit):
+        try:
+            msg = json.loads(proj.get("device_message") or "{}")
+        except (TypeError, ValueError):
             continue
-        st = str(h.get("print_status") or "")
-        if "finish" in st.lower() or "100" in str(h.get("progress") or ""):
-            raise PrecheckBlocked(
-                "dup", f"{Path(file).name} 已在历史中标记完成 ({st})，"
-                       f"结束于 {h.get('end_time') or '?'}")
-        # stopped / failed -> resend expected
-        return {"ok": True, "msg": f"同名记录状态为 {st}，允许重发"}
-    return {"ok": True, "msg": "历史中无同名完成记录"}
+        if msg.get("taskid") is not None:
+            by_task[str(msg["taskid"])] = msg
+    rows = []
+    for item in cloud.print_history(page, limit):
+        msg = by_task.get(str(item.get("task_id"))) or {}
+        rows.append({
+            "name": msg.get("filename") or item.get("gcode_name"),
+            "task_id": item.get("task_id"),
+            "print_status": item.get("print_status"),
+            "state": msg.get("state"),
+            "progress": msg.get("progress"),
+            "layers": msg.get("total_layers"),
+            "start": _fmt(item.get("create_time")),
+            "end": _fmt(item.get("end_time")),
+            "print_time": item.get("print_time"),
+        })
+    return rows
+
+
+def _finished(r: dict) -> bool:
+    """``print_status`` 2 is the cloud's own record; ``state``/``progress`` only
+    exist for tasks the printer still reports, so trust either."""
+    if str(r.get("print_status")) == "2":
+        return True
+    return r.get("state") == "finished" and (r.get("progress") or 0) >= 95
+
+
+def _stopped(r: dict) -> bool:
+    return str(r.get("print_status")) == "3" or r.get("state") == "stoped"
+
+
+def dup_check(cloud, path: str, *, force_repeat: bool = False) -> dict:
+    """Refuse a file that already printed to completion."""
+    if force_repeat:
+        return {"ok": True, "msg": "duplicate check skipped (force_repeat)"}
+    try:
+        rows = history_rows(cloud, 1, 20)
+    except Exception as e:  # an unreachable history must not block, nor pass silently
+        return {"ok": True, "warned": True,
+                "msg": f"history lookup failed ({str(e)[:120]}); not treated as a duplicate, "
+                       "confirm by hand"}
+    want = normalise_name(path)
+    hits = [r for r in rows if normalise_name(r.get("name") or "") == want]
+    done = [r for r in hits if _finished(r)]
+    if done:
+        it = done[0]
+        return {"ok": False, "stage": "dup",
+                "msg": f"{it.get('name')} was already printed to completion "
+                                    f"({it.get('start')} - {it.get('end')}, {it.get('progress')}%). "
+                                    "Pass force_repeat=true to print it again."}
+    stopped = [r for r in hits if _stopped(r)]
+    if stopped:
+        top = max((r.get("progress") or 0) for r in stopped)
+        return {"ok": True, "msg": f"earlier attempts stopped (highest {top}%) and never finished"}
+    return {"ok": True, "msg": "no earlier run of this file found"}
+
+
+def precheck(cloud, *, status: dict | None = None, vision=None, skip_vision: bool = False,
+             force_clean: bool = False) -> dict:
+    """Printer must be idle and the bed empty before anything is sent.
+
+    ``vision`` is a callable returning the verdict dict of
+    :class:`~anycubic_mcp.vision.VisionChecker.check`. An empty bed is accepted
+    only on an explicit vision "empty" or on the cloud's clean-plate flag; "the
+    camera could not tell" never passes on its own.
+    """
+    status = status if status is not None else cloud.printer_status()
+    if not status:
+        return {"ok": False, "stage": "offline",
+                "msg": "status query returned no data (printer offline, or the printer id is wrong)"}
+    if status.get("is_printing") == 2 or BUSY_REASON_MARK in (status.get("reason") or ""):
+        return {"ok": False, "stage": "busy",
+                "msg": f"printer is busy (is_printing={status.get('is_printing')}): "
+                       f"{status.get('reason') or ''}"}
+    if force_clean:
+        # The operator vouches for the bed; the machine still has to be free.
+        return {"ok": True, "msg": "precheck passed (operator confirmed the bed is clear)"}
+    clean_flag = status.get("is_clean_plate") in (1, "1")
+    if vision is not None and not skip_vision:
+        try:
+            v = vision()
+            if v.get("bed_clear") is False:
+                return {"ok": False, "stage": "bed_not_empty",
+                        "msg": f"the bed is not empty: {v.get('desc')}", "vision": v}
+            if v.get("bed_clear") is not True:
+                errs = "; ".join(f"{m}: {e}" for m, e in (v.get("errors") or {}).items())
+                raise RuntimeError(f"vision could not judge the bed ({v.get('verdict')}): "
+                                   f"{v.get('desc')} {errs}"[:600])
+            if v.get("fallback") and not clean_flag:
+                raise RuntimeError("only fallback vision models judged the bed empty "
+                                   "(primary unavailable); that is not accepted alone")
+            return {"ok": True, "msg": "precheck passed (vision confirmed the bed is empty)",
+                    "vision": v}
+        except Exception as e:
+            if clean_flag:
+                return {"ok": True, "msg": f"vision check failed ({e}); passed on the cloud "
+                                           "clean-plate flag"}
+            return {"ok": False, "stage": "bed_unconfirmed",
+                    "msg": f"vision check failed and the bed is not confirmed clean "
+                           f"(is_clean_plate=0): {e}"}
+    if not clean_flag:
+        return {"ok": False, "stage": "bed_unconfirmed",
+                "msg": "the bed is not confirmed clean (is_clean_plate=0) and no "
+                       "vision check was made"}
+    return {"ok": True, "msg": "precheck passed (cloud clean-plate flag)"}

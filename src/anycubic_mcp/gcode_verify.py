@@ -129,7 +129,7 @@ def verify(path: str) -> dict:
                 if i < j and _bbox_overlap(a, b)]
     # first-layer tool regions: two tools extruding into the SAME area is the
     # signature of the stacked-plates incident. The prime tower is a shared zone
-    # (every tool prints its slice of it), so require heavy mutual渗透 (>50% of
+    # (every tool prints its slice of it), so require heavy mutual penetration (>50% of
     # the smaller tool's points inside the bbox intersection), not just bbox touch.
     per_tool: dict[str, list[tuple[float, float]]] = {}
     for x, y, t in first:
@@ -162,20 +162,24 @@ def verify(path: str) -> dict:
             "tool_bboxes": bboxes}
 
 
-# ---------- 换料横移碰撞检查 (verify_switch_safety) ----------
-# 背景: KX 固件 ACE 换料例程会自主降 Z 横移到擦料位(黑盒路径)。
-# 喷嘴上方 X 横梁距喷嘴约 30mm (height_to_rod); 换料横移时横梁扫过高度
-# 最坏 ~Z+30。若床上有已完成件顶高超过该高度且横移路径可能穿过 -> 剐蹭。
-# 撞机实证: 山竹旧版 T3 换料时紫帽38mm 在床, 横梁剐中帽顶 (m21488)。
-BEAM_CLEARANCE = 30.0   # X横梁距喷嘴高度 (height_to_rod)
-BEAM_FLOOR_Z   = 3.0    # 最坏假设: 固件换料横移时喷嘴降至该高度
-COMPONENT_BOTTOM = 10.0 # 假说B: 组件底距喷嘴 (G-code Z 不降时的平移)
+# ---------- tool-change traverse collision check (verify_switch_safety) ----------
+# Background: the KX firmware ACE tool-change routine autonomously drops Z and
+# traverses to the wipe position (a black-box path). The X crossbar above the
+# nozzle sits about 30mm above it (height_to_rod); during the tool-change
+# traverse the crossbar sweeps at worst through ~Z+30. Any finished part on
+# the bed whose top exceeds that height and whose footprint the traverse may
+# cross -> scraped.
+# Crash evidence: Shanzhu old version, at the T3 tool change a 38mm purple
+# cap was on the bed and the crossbar struck the cap top (m21488).
+BEAM_CLEARANCE = 30.0   # height of the X crossbar above the nozzle (height_to_rod)
+BEAM_FLOOR_Z   = 3.0    # worst-case assumption: the nozzle drops to this Z during the firmware tool-change traverse
+COMPONENT_BOTTOM = 10.0 # hypothesis B: distance from the nozzle to the bottom of the gantry assembly (pure translation when G-code Z does not drop)
 
 
 def _parse_objects_and_switches(txt):
-    """返回 (tool_bbox, switch_events)
+    """Return (tool_bbox, switch_events)
     tool_bbox: Tn -> [x0,x1,y0,y1,zmax]
-    switch_events: [(tool, z_before, x_before, y_before)] 按出现序去重相邻
+    switch_events: [(tool, z_before, x_before, y_before)] in order of appearance, adjacent duplicates removed
     """
     obj_re = re.compile(r';\s*printing object (\S+) id')
     tool_bbox = {}
@@ -218,32 +222,36 @@ def _parse_objects_and_switches(txt):
 
 
 def verify_switch_safety(path):
-    """检查多色 by-object G-code 的每次换料横移是否会剐蹭床上件。
+    """Check whether each tool-change traverse of a multi-colour by-object G-code would scrape parts on the bed.
 
-    机理(撞机实证 m21488): 固件 ACE 换料例程从「刚打完件」顶部出发自主降 Z
-    横移到擦料位(黑盒)。喷嘴上方 X 横梁距喷嘴 30mm, 换料横移最坏扫过
-    Z~3+30=33mm 高度带。
-    分档:
-      origin_hit: 换料起点件(刚打完的件)顶高 >33mm -> 高危 BLOCK
-                  (山竹撞机=起点紫帽38被横梁剐中; 该件就在横移启动带上)
-      path_hit:   其他床上已完成件顶高 >33mm -> 中危 WARN(横移路径黑盒,
-                  4 个历史成功案例属此类=赌赢, 不保证下次)
-      warn:       组件底=Z_before+10 假说下会被扫到的矮件 -> WARN
-    返回 {ok, verdict, risk_level, switches:[...]}
+    Mechanism (crash evidence m21488): the firmware ACE tool-change routine starts from the top of the
+    just-finished part, drops Z on its own and traverses to the wipe position (black box). The X crossbar
+    above the nozzle sits 30mm from the nozzle; the tool-change traverse sweeps at worst through the
+    Z~3+30=33mm height band.
+    Classification:
+      origin_hit: the switch-origin part (just finished) taller than 33mm -> high risk BLOCK
+                  (the Shanzhu crash = the origin 38mm purple cap was struck by the crossbar; that part
+                  sits right in the traverse launch band)
+      path_hit:   other finished parts on the bed taller than 33mm -> medium risk WARN (the traverse path
+                  is a black box; the 4 historical successes of this class were lucky, no guarantee for
+                  the next time)
+      warn:       short parts that would be swept under the hypothesis component-bottom = Z_before+10 -> WARN
+    Returns {ok, verdict, risk_level, switches:[...]}
     """
     txt = open(path, encoding='utf-8', errors='ignore').read()
-    # by-object 检测: ; printing object 名字序列出现切换才是逐件模式。
-    # 逐层多色(魅惑菇/旋风豌豆一板等十几例)换料后回原位继续打, 历史零撞 -> PASS。
+    # by-object detection: it is by-object mode only when the '; printing object' name sequence switches.
+    # By-layer multi-colour (about a dozen jobs, like the one-board mushroom and pea prints) returns to
+    # the same position after a tool change and keeps printing; zero crashes in history -> PASS.
     obj_seq = re.findall(r';\s*printing object (\S+) id', txt)
     n_parts = len(set(obj_seq))
     n_sw = sum(1 for a, b in zip(obj_seq, obj_seq[1:]) if a != b)
-    # by-object: 名字切换次数 <= 件数(每件连续打完才换下一件);
-    # 逐层: 名字频繁来回切换(每层都遍历各件) -> n_sw 远超 n_parts。
+    # by-object: name switch count <= part count (each part finishes in one run before the next starts);
+    # by-layer: names switch back and forth frequently (every layer visits every part) -> n_sw far exceeds n_parts.
     by_object = bool(obj_seq) and n_sw <= max(1, n_parts)
     if not by_object:
         n_switch = len(re.findall(r'(?m)^T\d\s*$', txt))
         return {'ok': True, 'verdict': 'PASS', 'risk_level': 'PASS',
-                'mode': 'by-layer', 'note': f'逐层模式({n_switch}次选料): 换料后返回当前层原位, 历史零撞机',
+                'mode': 'by-layer', 'note': f'by-layer mode ({n_switch} tool selections): returns to the same position on the current layer after each tool change; zero crashes in history',
                 'switches': [], 'tool_bbox': {}}
     tool_bbox, _ = _parse_objects_and_switches(txt)
     lines = txt.splitlines()
@@ -295,15 +303,15 @@ def verify_switch_safety(path):
         if origin:
             bb = tool_bbox.get(origin)
             if bb and bb[4] > beam_floor:
-                origin_hits.append(f"{origin}(起点件顶{bb[4]:.0f}mm>横梁{beam_floor:.0f})")
+                origin_hits.append(f"{origin}(origin-part top {bb[4]:.0f}mm > crossbar {beam_floor:.0f})")
         for d in others:
             bb = tool_bbox.get(d)
             if not bb:
                 continue
             if bb[4] > beam_floor:
-                path_hits.append(f"{d}(床上{bb[4]:.0f}mm>横梁{beam_floor:.0f})")
+                path_hits.append(f"{d}(on-bed {bb[4]:.0f}mm > crossbar {beam_floor:.0f})")
             elif bb[4] > z + COMPONENT_BOTTOM:
-                warn_parts.append(f"{d}(顶{bb[4]:.0f}>组件底{z + COMPONENT_BOTTOM:.0f})")
+                warn_parts.append(f"{d}(top {bb[4]:.0f} > component bottom {z + COMPONENT_BOTTOM:.0f})")
         status = 'PASS'
         if origin_hits:
             status = 'BLOCK'; ok = False

@@ -1,169 +1,241 @@
-# 换料横梁 33mm 红线与按颜色拆单
+# Tool-change sweep and job splitting — reference
 
-> 2026-11-21 实机撞机事故复盘。适用于 Anycubic Kobra X + ACE 四色 + Orca（逐件 `by object` 多色板）。
+Reference for planning multi-colour jobs on Anycubic Kobra X + ACE 2 Pro
+(OrcaSlicer by-object plates). The incident narratives behind these rules are
+in [incidents.md](incidents.md); every number below was measured on this
+machine or replayed against its cloud history.
 
-## 1. 事故
+## The firmware tool-change motion model
 
-同一板上两件：
+When one part finishes and the next needs a different tool, the firmware does
+this (described by the operator, cross-checked against 32 historical G-code
+files):
 
-| 件 | 高度 | 工具 |
-|---|---|---|
-| `1.stl_1` | 73.6mm | T0 |
-| `1.stl_2` | 37.5mm | T0 |
+1. The part ends; the nozzle sits at the part's last position at
+   **Z = part top + 0.4 mm** (`ZHOP_AT_CHANGE` — measured, 0.4 across all 32
+   files).
+2. **The bed does not move** (Y stays constant). The X carriage travels
+   **straight left** to the wipe position at the machine's far left.
+3. Only after the wipe does the bed move to the next part.
 
-打印顺序 = 对象定义顺序：先 73.6mm，后 37.5mm。开始打第二件时喷嘴降到 `z≈0.4`，**热端/风扇罩顶部仍在约 33mm 高度**；横移过床时剐掉了已经打完的 73.6mm 那件。
+So every tool change sweeps a line: **straight left, at constant Y, at the
+height of the finished part's top + 0.4 mm.** Any part printed *earlier* that
+sits on that line (within a ±20 mm band in Y, `SWEEP_BAND_R`) and is taller
+than the nozzle height gets hit. This motion is not in the G-code; the gate
+(`print_gate.change_sweep`) reconstructs it from the part end positions.
 
-两件外框平面距离 67.8mm——**远大于** `extruder_clearance_radius`(45mm)，所以这不是间距问题，是**高度穿透**。
+Conservative values: `SWEEP_BAND_R = 20` mm, `SWEEP_MARGIN = 1` mm minimum
+clearance, both overridable via `PRINT_GATE_SWEEP_R` /
+`PRINT_GATE_SWEEP_MARGIN`. `sweep_lift` (the height the firmware might lift
+before the sweep) stays 0 unless someone measured it; 3 replayed jobs that
+finished despite a predicted hit suggest there may be a 2.5–17 mm lift, but
+that is unconfirmed and never assumed.
 
-## 2. 红线
+## The 33 mm gantry clearance line
 
-- Orca 参数 `extruder_clearance_height_to_rod = 30mm`：换料（横梁横移扫过整张床）时允许的净空高度带。
-- **不可为了"让板子通过检查"而调大**。本次事故的直接原因就是把它从 30 改成 200，同时把检查侧 `print_gate.CLEAR_HEIGHT_TO_ROD` 也从 30 改成 200 —— 两道保险一起拆掉。
-- 同一份废 gcode 用 `PRINT_GATE_HEIGHT_ROD=33` 重跑立刻报：
-  ```
-  FAIL [碰撞] 第 1 件 1.stl_1_id_0_copy_0 高 73.6mm > 龙门净空 33.0mm，后面还有件
-  ```
+`extruder_clearance_height_to_rod = 30 mm` (Orca preset) and
+`PRINT_GATE_HEIGHT_ROD = 30` (gate side, `print_gate.CLEAR_HEIGHT_TO_ROD`)
+define the height band the X gantry sweeps over the bed. Measured hardware
+behaviour: when the nozzle is at Z≈0.4 the hotend/fan-shroud top is still at
+about **33 mm**.
 
-## 3. 判据
+**Never relax either value to make a plate pass.** The 2026-11-21 crash
+happened exactly because both were raised to 200 at once (see
+[incidents.md](incidents.md)). A plane distance of 67.8 mm between parts is
+irrelevant here: the failure mode is height penetration, not spacing.
+`PRINT_GATE_HEIGHT_ROD=33` is for post-mortem forensics only.
 
-一个作业里，**凡是 >30mm 的件必须是非最后一个对象**。做不到就拆单。
+Also true because of this line: on a by-object plate, a nozzle-path-point to
+earlier-tall-part-bbox distance under ~65 mm (`clearance_radius`) is unsafe;
+recommend ≥ 80 mm. Orca's own collision check is *stricter* than the 65 mm
+radius (a 90 mm clearance still triggered "too tall, will collide") — its
+warning is protection, not noise.
 
-原因：件顺序 = `Metadata/model_settings.config` 里对象定义顺序，API 改不了。
+## Layout and ordering rules
 
-- 改 `3D/3dmodel.model` 的 `<build>` item 顺序 → Orca 无视，顺序不变；
-- 改 `model_settings.config` 的对象块顺序 → 文件结构被破坏，`POST /project/open` 404。
+Decision tree for splitting a multi-part, multi-colour job:
 
-## 4. 拆单规则
+1. **Same colour, many parts → one plate, by layer.** No tool change means no
+   sweep; all parts rise together with the nozzle, so the "tall part last"
+   restriction does not apply (a 69 mm part has printed fine next to small
+   ones). This is the default for single-colour batches.
+2. **Different colours → by object** (`print_sequence="by object"`), one part
+   (or one colour group) at a time, tool change between groups. Best for ≤ 4
+   parts that can be spaced; once measured 267 tool changes drop to 2, saving
+   ~53 min and 14.5 g versus by-layer on the same plate.
+3. **One job per colour** when the colours cannot share a plate safely —
+   zero tool changes per job.
 
-设作业里有若干件，按"是否 >30mm"分组：
+By-object layout rules:
 
-1. 矮件（≤30mm）可以任意混色同板——换料发生时床上没有高件，安全。
-2. 高件（>30mm）**只能有一个颜色**，且该颜色的所有件排在最后。
-3. 若 >30mm 的件分属 ≥2 种颜色 → **物理上不可能一板**，按颜色拆成独立作业（每个作业单色，零换料）。
+- **Same colours adjacent, shortest part last** (the last part produces no
+  follow-up sweep; fewer tool changes also means fewer sweeps).
+- **Any part taller than the 30 mm clearance must not be followed by more
+  parts.** If it is the only tall part, print it last. Parts ≤ 30 mm can mix
+  colours freely.
+- **Tall parts in ≥ 2 colours cannot share a by-object plate** — physically
+  impossible; split into one job per colour (or the tall part alone, last).
+- **The sweep-line rule**: in the source part's Y band (±20 mm), nothing
+  already printed to its *left* may be taller than the source part. Put tall
+  parts rightmost in their Y band, or give them their own Y band, or print
+  them last.
+- **Part order equals object definition order** in
+  `Metadata/model_settings.config` — the REST API cannot change it. Editing
+  `3D/3dmodel.model` build order is ignored by Orca; reordering the
+  metadata blocks corrupts the file (`POST /project/open` → 404). To reorder:
+  delete all objects and re-import via `POST /model` in the desired order.
+- **Reference layout for three parts**: bottom-left (tallest) / top-right
+  (second) / top-left (shortest), one corner each; two tall parts go on the
+  farthest diagonal.
+- **Spacing**: shelf/rack packing gap 80 mm (`PACK_GAP`) — 60 mm makes Orca
+  reject the plate as too close.
+- When the gate refuses a by-object job, it enumerates order-only safe
+  sequences (≤ 8 parts, fewest tool changes first). Use them before
+  re-layout; otherwise move parts or split the job.
 
-本次大哥 7 件实测：73.6 / 37.5 / 45.8 / 36.2 四件 >30mm 且分属绿/蓝/黑 → 最终拆成 4 单（绿矮、绿高、黑、蓝、黄白）。
+Same filament on two tool numbers (false-positive bypass): `gcode_verify`
+aggregates bounding boxes by tool number, so two parts both on T0 make the
+"origin part" bbox include the not-yet-printed tall part and trigger a false
+hit. The fix is putting the tall part on its own tool
+(`slice_model.py --ext-size "43.1x35.1:3"`) — it costs one extra tool change
+(a same-colour change still runs the wipe sequence), so use it only to bypass
+the false positive.
 
-## 5. 同一种料占多个 T 号（绕过假阳性）
+Parts that start right after a tool change get no purge — their first layer
+tends to under-extrude. Give first-layer-critical parts the first tool, or
+reslice critical parts single-part single-colour.
 
-`anycubic-mcp` 的 `gcode_verify.verify_switch_safety` 用 `tool_bbox`，**按工具号聚合**：同料两件都用 T0 时，"起点件" bbox 会把**还没打的高件**也算进来 → 换料时误报 `起点件顶36mm>横梁33`，而那时床上只有 5.16mm。
+## Tool numbers must be T0..T3
 
-解法：`slice_model.py --ext-size "43.1x35.1:3"`（按 `size_mm` 匹配、单独 `set_extruder`），把高件挪到 T2：
+The G-code's tool numbers come from the 3mf objects' `extruder` values, **not**
+from slicing parameters. The machine has four tools (T0–T3); `slots` maps
+T0, T1, … in order to physical slots. A single-colour file containing `T3` or
+`T6` (from a 7-filament project) runs the whole cycle, the cloud records
+100 %, and nothing extrudes.
 
-```
-T0 黑矮件 → T1 黄件 → T2 黑高件（最后）
-```
+- Single-colour jobs: only `T0` in the file.
+- Multi-colour jobs: consecutive `T0..Tn`, and the count matches the `slots`
+  given.
+- Mechanical pre-send check: `grep -n "^T[0-9]" <gcode>` (or
+  `print_gate`/`verify_gcode`, which report the tools used).
+- Fix the project, not the G-code: rewrite the extruder values and re-slice
+  (`scripts/_patch_single.py` in the workspace toolchain).
+- If a corrected T0 file *still* extrudes nothing, stop blaming the G-code:
+  run the printer's per-channel feed test and try a known-good slot.
 
-代价：多一次 T 切换（同色也算换料，会走一次换料流程），只在必须绕过假阳性时使用。
+## First-layer anchoring criteria
 
-## 6. 换料后的首层缺料
+`verify_first_layer_anchoring` checks each part's own first layer
+(brim/skirt/support extruding points):
 
-同板里排在**换料之后**的件，换料流程没有 purge，首层容易缺料/糊（11-19 绿茎断丝、11-22 大哥黄件"打呲"都是这个机制）。
+| verdict | condition | meaning |
+| --- | --- | --- |
+| PASS | brim > 0, or enough body points | anchored |
+| WARN | body ≤ 2 and support ≥ 50 | small arc-bottom part anchored by support (e.g. an eyeball) |
+| WARN | body > 20, support ≥ 3× body, support ≥ 200 | wide arc shell edge plus support mesh |
+| WARN | support > 2× body | adhesion relies mainly on support |
+| BLOCK | brim = 0 and body < 100 | thin bare arms — not forceable |
 
-对策：关键件**单件单色**重切（全程 T0，零换料）。多色板上尽量把"首层要求高"的件放在第一个 T。
+Thin arms, stars, spokes, rings: slice with `brim_type=outer_only`,
+`brim_width=8` (the legal value is `outer_only`, not `outer_brim`). A brim is
+not generated for pure-support first layers (it follows the model outline);
+those parts anchor through the support mesh. `initial_layer_print_height`
+0.2 mm; 0.45 compresses the first layer too much.
 
-## 7. 检查脚本
+## Bed-sweep path facts
 
-```bash
-# 五项检查（含 33mm 红线，默认 30mm 不放松）
-python scripts/print_gate.py X.gcode --slots 0,2
+The G-code contains no `G28` — homing is done by the firmware/cloud (the
+`G9111` macro) before the first move, which is a bed-level travel straight to
+the first part's start. Anything left on the bed is dragged.
 
-# 明确放宽（仅用于复盘取证，不是日常操作）
-PRINT_GATE_HEIGHT_ROD=33 python scripts/print_gate.py X.gcode --slots 0,2
-```
+- The start segment (all moves before the first extrusion) below the
+  clearance height → the job `requires_empty_bed`.
+- A tail/parking segment after the last extrusion that travels > 5 mm below
+  part height → FAIL.
+- Wipe towers: the real tower extent is *not* the configured
+  `wipe_tower_x` — take the actual X/Y bbox and max Z from the `;TYPE:Prime`
+  blocks (configured 30 mm width, observed footprints up to 40×45 mm). The
+  last-printed part (or any part as tall as the tower) needs ≥ 65 mm, ideally
+  ≥ 80 mm, from the tower edge. Orca's automatic tower placement does not
+  check part distance — move the *short/last* part, never the earlier tall
+  part.
 
-## 2026-11-22 补丁：扫床路径检查（第六项）+ 空盘凭证（第十查）
+## Orca REST API facts
 
-### 撞机现场
-大哥1 单里 `1.stl_1`(73.6mm) 先打、`1.stl_2`(37.5mm) 后打。打第二件时喷嘴降到 z≈0.4，
-热端/风扇罩顶部约 33mm，横移扫过时撞上床上 73.6mm 的绿件。
-`verify_switch_safety` 当时只建模「换料点」，**没有覆盖开工归位后贴床直奔件起点这一段**，
-于是「33mm 红线」在换料检查里成立、在开工段里完全不生效。
+Observed against OrcaSlicer's local REST API (`http://<host>:13130/api/v1`,
+auth `X-Api-Token`):
 
-### 新增 `print_gate.py::parse_sweep()`
-实测 gcode 里根本没有 G28（归零由固件/云端 `G9111` 段负责），第一条移动就是
-`G1 X15.802 Y34.946 F18000`（Z 仍为 0.2 层高）—— **归位后喷嘴贴着床面直奔件起点**，
-床上任何残留都会被剐。因此该项输出：
+- `PUT /config` per-filament keys (`nozzle_temperature`, `hot_plate_temp`, …)
+  accept a **single value** (`"205"`); `"205,205,205,205"` fails the whole
+  call with `per_filament_length_mismatch`. `GET /config` returns
+  cross-slot merged values — do not copy them back.
+- `filament_colour` must be an array matching the project's filament count
+  (reopened projects may declare 7 or 10); pad with the last colour, or the
+  first `PUT` is rejected and nothing applies.
+- Extruder values > 4 are clamped to 1 on open — rewrite them statically
+  before opening (single-pass regex; sequential string replacement re-edits
+  already-changed values).
+- Plate metadata overrides the API: each plate's `model_settings.config` may
+  carry `<metadata key="print_sequence" .../>`; `PUT /config
+  print_sequence=by object` reports `applied` while slicing stays by-layer.
+  Rewrite it statically before open, or use a new clean plate.
+- Projects with machine script keys fail `POST /project/open` with 422
+  `{"error":"blocked_by_remote_api_policy","keys":["machine_start_gcode",…]}`
+  — strip those keys first (`strip_3mf.py` in the workspace toolchain).
+- First-slice idle: right after opening a project the first `POST /slice`
+  often returns `started:true` with `slice_result_valid=false` and
+  `GET /gcode` 409 `not_sliced` — retry (the toolchain retries 3 rounds).
+- `out_of_date: true` slice results must not be used; re-slice.
+- Object ids increment with every new project; guessing ids yields
+  `unknown_object` — `list_objects` first. `move_object_to_plate` changes
+  plate membership only (no re-packing); moving to a nonexistent plate fails
+  silently — re-check afterwards.
+- `new_project` + `load_model` deadlocked at 5 % on one STL batch
+  ("slicing mesh"); `open_project` + `add_plate` (clean plate) is the
+  reliable by-object route.
+- Launching Orca from a service/sandbox on Windows: WMI
+  `Win32_Process.Create` with the **exe absolute path only** — extra
+  arguments (`--start /b`) make it exit instantly with no log.
+- G-code object markers: `EXCLUDE_OBJECT_START` appears per layer per part in
+  by-object files — dedupe by first occurrence for the true order;
+  `EXCLUDE_OBJECT_END` lines have no leading semicolon
+  (`re.match(r";?EXCLUDE_OBJECT_END")`).
+- Counting T events distinguishes modes: by-object ≈ one per colour change
+  (~N−1 for N colours); by-layer = accumulated per-layer changes (dozens).
+- `check_placement` judges `fits` in world coordinates (no plate-origin
+  offset) — small-bed false alarms can be ignored; slicing success is the
+  criterion.
+- Orca's slicing warnings are field lessons — treat level ≥ 3 / errors as
+  must-fix, list accepted warnings in the delivery notes, and never silently
+  relax `extruder_clearance_radius`/`height_to_rod` to silence one.
+- Close OrcaSlicer after slicing: it holds the API port and hundreds of MB;
+  repeated WMI launches can double-bind the port (two instances on 13130
+  happened), and a resident instance makes incident forensics ambiguous.
 
-- `start`：起点段移动次数、XY 覆盖、最低 Z、路径长度
-- `end`：最后一次挤出之后的停放段（本项目收尾只有 `M400/M140/M104/M107/M84`，无停放移动）
-- `requires_empty_bed`：起点段最低 Z < `CLEAR_HEIGHT_TO_ROD`(30) 即为 True
+## Slicing preset notes (Kobra X)
 
-判定规则：
-- 收尾段若 `len_mm > 5` 且最低 Z 低于件高 → **FAIL**（会剐本单自己的件）
-- 起点段 → WARN + 置 `requires_empty_bed`，由发送侧强制空盘
+- Preset "Anycubic Kobra X 0.4 nozzle" + 0.16/0.20 mm process: the default
+  speeds exceed the flow ceiling (`check_profile_physics` reports
+  `flow_ceiling` fail). Reduced speeds: gap_infill/sparse_infill/
+  internal_solid_infill 170, inner_wall 180, outer_wall/top_surface 140,
+  initial_layer 45 mm/s.
+- Walls 2 → 3 for important parts; supports `enable_support=1`,
+  `threshold_angle=30`, tree (auto).
+- KX firmware macro: start `G9111 bedTemp=60 extruderTemp=215/220`; slice
+  with Orca 2.5 + the imported official KX preset (`gcode_flavor=klipper`),
+  not a generic Marlin profile.
+- Object Z extents come from **extruding moves only** (files whose layer
+  change Z moves sit outside object blocks need modal-Z tracking); counting
+  every seen Z reports travel lifts as part height.
 
-### `kx_send` 第十查：clean_unconfirmed
-```python
-if _r.get('requires_empty_bed'):
-    if (force_clean or skip_vision) and not str(clean_confirmed or '').strip():
-        return {"ok": False, "stage": "clean_unconfirmed", ...}
-```
-跳过视觉（`force_clean=True` 或 `skip_vision=True`）时必须传
-`clean_confirmed="人工确认床空 03:12 已取件"`，否则拒发；带凭证则写进 `five_warns` 留痕。
-这条堵的正是 11-21 那次「视觉把地面黄胶带当成床上异物 → 我 force_clean 跳过 → 床空唯一兜底失效」。
+## Gate thresholds at a glance
 
-### 使用
-```bash
-python scripts/print_gate.py x.gcode --slots 0,3     # 第 6 行输出扫床路径与 requires_empty_bed
-```
-
----
-
-## 2026-11-24 补丁：工具号(T) 必须压到 T0 —— 单色件的「打完了但床上没件」
-
-### 现象
-单色件（茄子忍者粉、紫）发出后，云端 `progress=100`、`print_count` +1，但床上什么都没有，喷嘴也正常升温。
-
-### 根因
-gcode 里的工具号由 3mf 里对象的 `extruder` 决定，不是由切片参数决定：
-- 粉件 gcode 第 269 行是 `T3`，紫身是 `T6`（机器只有 T0–T3，T6 根本不存在）
-- 而 `kx_send(..., slots=[3])` 是按 **T0 → 槽4** 建立映射
-- 二者对不上：机器按 T3 选通道、映射表里没有 T3 的槽位 → 流程跑满但不出丝，云端仍记 100%
-
-对早期单件（绿茎/拔键器）能成功，是因为那些工程本来就只有一个 filament，gcode 自然是 `T0`。
-
-### 修法（已固化）
-1. `scripts/_patch_single.py <src.3mf> <dst.3mf> <hex>`：把 `Metadata/model_settings.config` 里所有
-   `key="extruder" value="N"` 改成 `value="1"`，并把 `project_settings.config` 的 `filament_*`
-   数组压成单值、`filament_colour` 设为目标色。
-2. 用 `scripts/slice_job.py` 对这个单色工程切片 → gcode 里只有 `T0`。
-3. 发送前机械校验：`grep -n "^T[0-9]" <gcode> | head`，必须只有 `T0`（多色件则必须是连续 T0..Tn）。
-
-### 顺带记录
-- **Orca 由 WMI 拉起时，CommandLine 只能用 exe 绝对路径**；带 `--start /b` 会秒退、无日志。
-- **`scan_token_wide.py` 的输出 JSON 是纯 list**（不是 dict，没有 `hits` 键），直接遍历即可。
-- 11-24 复测：改成 `T0` 后**仍然没有出件** → 工具号不是唯一原因，指向 **槽4/通道4 送料**；
-  该类现象先做面板「单通道出料 50mm」测试，再决定是否换槽重发。
-
----
-
-## 2026-12-05 补丁：换料横扫（第七项）—— 床不动、X 向左走到排丝位
-
-### 现象
-`宝石商石榴A`（逐件：红 26.1 → 棕 11.9 → 白 6.6 → 红小 2.8）第 3 次换料时撞上留在床上的 26.1mm 红大件。
-gcode 走位仿真无穿件（件间移动在 26.52mm 高位）——撞的是固件换料动作，不在 gcode 里。
-
-### 固件换料逻辑（用户口述，32 个历史档回放核对）
-一件打完 → 床不动（Y 不变）→ X 直接走到机器最左端排丝换料 → 之后才动 Y。
-
-### 判定（`scripts/print_gate.py`：`change_sweep` / `eval_order` / `safe_orders`）
-```
-第 i 件打完：喷嘴 Z = 该件顶面 + 0.4，位置 = 该件收尾点
-横扫线：Y 不变，从收尾点向左到机器最左端
-线上（Y 外扩 SWEEP_BAND_R=20mm）更早打好的件 j：净空 = Z - 件高_j ；< SWEEP_MARGIN(1mm) → FAIL
-```
-- REFUSE 时自动枚举「位置不动、只换顺序」的可行顺序（换料次数最少优先）。
-- `--sweep-lift <mm>`：用户明确确认固件横扫前会先抬升多少时才传；默认 0。
-
-### 回放（`scripts/fc_validate.py`）
-| 结局 \ 预测 | 会撞 | 安全 |
-|---|---|---|
-| 打完 | 3（净空 −0.08 / −2.48×2，见下） | 20 |
-| 中途停 | 3（山竹体 −17.2、石榴A −19.1、冰晶 四件 −23.1，均为已知撞机） | 6（堵料/掉线/秒停） |
-
-3 单「预测会撞却打完」未解释：要么固件有 2.5–17mm 抬升，要么小件被撞歪没人发现。确认前不假设抬升。
-
-### 排版规则
-同色相邻、最矮最后；每次换料的源件所在 Y 带（±20mm）左边不能有比它高的已打件；需要 reorder 时按
-`POST /model` 导入顺序控制打印顺序；避不开就把高件单独切单色单。
-
+| constant | value | env override |
+| --- | --- | --- |
+| `CLEAR_RADIUS` (plane distance, hard fail) | 45 mm | — |
+| `CLEAR_HEIGHT_TO_ROD` (gantry line) | 30 mm | `PRINT_GATE_HEIGHT_ROD` |
+| `SOFT_GAP` (layout warning) | 60 mm | — |
+| `SWEEP_BAND_R` (tool-change Y band) | 20 mm | `PRINT_GATE_SWEEP_R` |
+| `SWEEP_MARGIN` (sweep clearance) | 1 mm | `PRINT_GATE_SWEEP_MARGIN` |
+| `ZHOP_AT_CHANGE` (measured) | 0.4 mm | — |
+| `sweep_lift` (unconfirmed firmware lift) | 0 mm | parameter, human-set only |

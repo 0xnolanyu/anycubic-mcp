@@ -1,27 +1,39 @@
-# Auto-generated config example — copy to ~/.anycubic-mcp/config.toml
-# (anycubic-setup writes this for you; see README)
+# anycubic-mcp configuration. Relative paths are resolved against this file's folder.
+# Environment variables that override the file: ANYCUBIC_TOKEN, ANYCUBIC_PRINTER_ID,
+# VISION_BASE_URL, VISION_MODELS (comma-separated), VISION_API_KEY.
 
 [cloud]
-# Path is resolved relative to the config dir (~/.anycubic-mcp)
+# Session token of a logged-in Anycubic desktop app. Written by `anycubic-token`.
+# Leave empty if you set the token with ANYCUBIC_TOKEN.
+session_token = ""
+# Or keep the token in its own file.
 session_token_file = "session_token.txt"
-# Or set env ANYCUBIC_TOKEN directly
 
 [printer]
-# numeric cloud printer id (anycubic-setup lists yours)
+# Printer id from `anycubic-token --list-printers` [ANYCUBIC_PRINTER_ID].
 id = 0
 
 [camera]
+# Capture bed photos through the printer camera.
 enabled = true
-# absolute path to the built kx_cam.exe (native/README.md)
-kx_cam_exe = ""
+# Agora capture helper built from native/kx_cam.cpp.
+kx_cam_exe = "kx_cam.exe"
+# Working folder for the helper. Keep it ASCII-only: the helper cannot open
+# other paths.
+dir = "camera"
+# Seconds to wait for a frame.
+timeout_s = 40
 
 [vision]
-# Any OpenAI-compatible multimodal endpoint (base_url + model + api_key).
-# Examples: http://192.168.x.x:4000/v1 with deepseek-v4.1-flash-ark via
-# LiteLLM, or http://127.0.0.1:11434/v1 with qwen2.5vl via Ollama.
+# OpenAI-compatible chat endpoint used to decide whether the bed is empty.
+# Leave empty to disable vision [VISION_BASE_URL].
 base_url = ""
-model = ""
-api_key = "none"
+# Model(s) tried in order; the first one is primary, the rest are fallbacks.
+# A fallback's "empty" verdict is never trusted on its own [VISION_MODELS].
+models = []
+# API key [VISION_API_KEY].
+api_key = ""
 
 [queue]
+# Local print queue file.
 file = "queue.json"

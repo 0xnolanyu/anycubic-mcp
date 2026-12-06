@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Anycubic MCP",
+    "description": "通过 anycubic-mcp 服务把 Anycubic 云端 3D 打印机接入 DeepSeek Harness，并附带 kx-print-pipeline 技能（多色逐件切片、防撞机、防错色）。使用：1) 安装 Python 服务：pipx install git+https://github.com/0xnolanyu/anycubic-mcp.git，然后运行 anycubic-setup（从已登录的 Anycubic 切片软件里读取会话令牌并写入配置）。2) 在「插件」页打开 dsh-anycubic-mcp-bridge 这一行。3) 新开会话；工具以 mcp__anycubic__printer_status、mcp__anycubic__send_print_job 等名字出现。发送任务前有多道安全检查，不通过会拒发，除非你在对话里说明原因并确认。数据：打印指令、G-code 文件和摄像头画面会发往 Anycubic 云端；如果配置了 AI 视觉端点，床面照片也会发往该端点。关闭本插件会移除技能和工具，打印机本身不会有任何变化。非官方软件，仅在 Windows + Kobra X 上验证过。"
+  }
+}

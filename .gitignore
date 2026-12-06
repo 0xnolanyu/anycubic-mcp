@@ -10,3 +10,5 @@ native/*.lib
 native/*.exp
 native/cfg.json
 native/cam_cpp.jpg
+pytest-of-*/
+.tmp/
