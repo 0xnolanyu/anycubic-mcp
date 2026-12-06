@@ -60,6 +60,13 @@ plan.json：`{"colors":[...], "slots":[T i→物理槽 0 基], "map":{"原extrud
 `python scan_token_wide.py <pid>`，ASCII + UTF-16LE 双扫进程内存，输出 `token_wide_<pid>.json`。
 取 **236 长度**那条，用 `kx_mcp_server._hdr()` 请求 printersStatus 验 `code==1`，再**双写**两个 token 文件。
 
+### `scan_token_macos.py` — macOS 取云端会话 token
+`~/.local/pipx/venvs/anycubic-mcp/bin/python scan_token_macos.py <pid> --validate --write`。
+原版切片软件受 Hardened Runtime 保护，内存读不了，要用**重签名的副本**。脚本读副本的可写内存
+（ASCII + UTF-16LE），候选逐个请求云端验 `code==1`，通过的写入 `~/.anycubic-mcp/session_token.txt`。
+只打印长度和字段名，不打印 token。切片软件日志里那种 RS256 access token 换不到会话，不要用。
+完整步骤见 `docs/macos-token.md`。
+
 ### `print_gate.py` 第七项：换料横扫（12-05 石榴A 撞机后新增）
 固件换料逻辑：一件打完 → 床不动（Y 不变）→ X 直接走到机器最左端排丝 → 之后才动 Y。
 模型：第 i 件打完时喷嘴 Z = 该件顶面 + 0.4；横扫线 = 沿 Y 不变向左；线上（Y 外扩 20mm）更早打好的件比它高 → FAIL，并自动枚举可行的打印顺序。

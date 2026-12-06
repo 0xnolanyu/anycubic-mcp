@@ -28,6 +28,13 @@ pipx install anycubic-mcp          # or: uv tool install anycubic-mcp
 anycubic-setup                     # interactive: token -> printer -> config
 ```
 
+`anycubic-setup` scans the memory of a running slicer, which only works on
+Windows. On macOS it cannot complete: follow
+[docs/macos-token.md](docs/macos-token.md) instead (a re-signed copy of the
+slicer plus `scripts/scan_token_macos.py`). If `pipx install anycubic-mcp`
+reports no matching distribution, install from GitHub:
+`pipx install git+https://github.com/0xnolanyu/anycubic-mcp.git`.
+
 Then register in your MCP client:
 
 ```json
