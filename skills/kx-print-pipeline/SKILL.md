@@ -322,3 +322,25 @@ gcode 里的走位不经过红件（件间移动都在 26.52mm 高位）——�
 - **修复**（`scripts/kx_mcp_server.py::_cpp_frame`，本地 `06_脚本` 同步）：开流前先删旧帧；事后必须是本次新写的文件（mtime ≥ 开流时刻），否则抛 `相机没有返回新帧（…）`。预检随之失败：`视觉核查失败且未确认清盘(is_clean_plate=0)` → 拒发，除非服务器清盘标志为 1，或走 `force_clean+skip_vision+clean_confirmed` 人工凭证。
 - **判读**：`frames:0` = 拉流连上但没有视频（夜间/相机被挡），不是网络问题；此时空盘与出料都只能靠人工确认。
 - 本单（玉米加农炮 C 棕件）因此**没有视觉验收**，只凭云端 finished 100% + `print_count` 105→106 判定打完。
+
+## 2026-12-06 追加：视觉预检的主路由订阅到期、备用模型只能拦不能放
+
+**现象**：`kx_send` 连续报 `视觉核查失败且未确认清盘(is_clean_plate=0): 'choices'`；带上 `force_clean` 走 `_start()` 也被 `PRECHECK_BLOCKED` 拦。真实原因藏在 HTTP 响应里：主路由 `deepseek-v4.1-flash-ark` 回 400 —— `Your account ... does not have a valid AgentPlan subscription, or your subscription has expired`（火山方舟 CodingPlan 到期），旧代码直接取 `["choices"]` 才抛出 KeyError。
+
+**事实**（101 的 litellm 实测）：
+- 可用模型列表里有 `glm-5.3`、`glm-5.3-flash`、`deepseek-chat` 等；`kimi-for-coding`、`k3.1-pro` 的 key 已失效（401/429）。
+- GLM 系列必须给 `max_tokens>=1500`，给 120 时推理占满 token，content 为空或一律答 false。
+- 6 张已人工判读的帧上：`glm-5.3-flash` 能看出蓝色成品、绿色 brim 细线、两张空床；但会把「喷头旁边的小白片」解释成反光而答 true，同一帧两次结果也会变。`glm-5.3` 更不稳定（空床上凭空报有物、蓝色成品漏判、颜色说错）。
+- 提示词写「不是俯视，是从机身前下方斜着拍」并要求「只根据床面上确实能看清的物体下结论，不要猜测」；让它输出 unknown 不可靠——床面只露一条边时它照样下结论。
+
+**规则（已进代码，`scripts/kx_mcp_server.py`）**：
+1. `_vision_bed_clear` 依次试 主路由 → `glm-5.3-flash`，`max_tokens=1500`，首行取 true/false/unknown；返回 `votes`、`errors`、`fallback`。
+2. `_precheck` 只有 `bed_clear is True` 才算「视觉确认床空」；None（床面不可见 / 没有可用模型）走兜底（清盘标志或人工凭证）。
+3. **备用模型的 true 不单独放行**：`fallback=True` 且服务器清盘标志不为 1 时拒发，等人工确认。备用模型说 false 照样拦。
+4. 主路由恢复后行为与以前一致（主路由的 true 可单独放行）。
+
+**主路由到期期间怎么发**：用户在对话里明确说「床已清」后，用 `kx_send(..., force_clean=True, skip_vision=True, clean_confirmed="<用户原话+时间>")`；发送前自己抓一帧亲眼看（相机角度不对就明说看不到）。
+
+**相机角度**：摄像头视角会变（有时对着机身上盖、料架，看不到床面）。抓到帧先自己看一眼再下结论；看不到床面就不要写「视觉确认」。
+
+**自测方法**：留几张已判读的帧（空床 / 有成品 / 打印中），改完视觉预检用它们回归；判读结果以文件 mtime 确认是新帧。

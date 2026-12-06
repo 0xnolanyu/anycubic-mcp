@@ -137,6 +137,13 @@ def _precheck(force_clean: bool, vision: bool = True) -> dict:
             v = _vision_bed_clear(_cpp_frame())
             if v.get("bed_clear") is False:
                 return {"ok": False, "msg": f"视觉检查发现床面有物品: {v.get('desc')}", "vision": v}
+            if v.get("bed_clear") is not True:
+                # None = 床面不可见 / 没有可用模型：不算“视觉确认床空”，交给下面的兜底（清盘标志或人工凭证）
+                errs = "; ".join(f"{m}: {e}" for m, e in (v.get("errors") or {}).items())
+                raise RuntimeError(f"视觉无法判定床面({v.get('verdict')}): {v.get('desc')} {errs}"[:600])
+            if v.get("fallback") and d.get("is_clean_plate") not in (1, "1"):
+                # 备用模型的 true 不单独放行（实测会把小白片当成反光），需要服务器清盘标志或人工确认
+                raise RuntimeError("床面由备用视觉模型判空(主路由不可用)，不单独作为放行依据")
             return {"ok": True, "msg": "前置检查通过(视觉确认床空)", "vision": v}
         except Exception as e:
             if d.get("is_clean_plate") in (1, "1"):
@@ -400,8 +407,29 @@ def _cpp_frame(wait_secs: int = 40) -> str:
         raise RuntimeError("相机没有返回新帧（kx_cam.exe 未写出新文件，旧帧已删除不做判断）" + (f": {tail}" if tail else ""))
     return outp
 
+_VLM_PROMPT = (
+'这是 3D 打印机摄像头的画面，拍摄角度不固定。第一步判断画面里能否看到打印床面（放料的深色纹理板）：完全看不到床面，或床面被机身、喷头挡住大半，第一行只输出 unknown。能看到床面时，判断床面上是否存在任何非机器本身的物体（成品、半成品、测试块、工具、夹具、耗材残料都算；喷头、料架、机身、地面上的东西不算）：床面完全无外来物体，第一行只输出 true；存在任何外来物体，第一行只输出 false。第二行起用中文简述依据。'
+)
+
+
+_VLM_PROMPT = (
+'这是3D打印机摄像头画面（不是俯视，是从机身前下方斜着拍）。判断打印床面上是否存在任何非机器本身的物体（成品、半成品、测试块、工具、夹具、耗材残料都算；喷头、料架、机身、地面上的东西不算）。如果画面里基本看不到打印床面，第一行只输出 unknown。床面完全无外来物体=true，存在任何外来物体=false。只根据床面上确实能看清的物体下结论，不要猜测。第一行只输出 true、false 或 unknown（小写），第二行起中文简述依据。'
+)
+
+
+_VLM_PROMPT = (
+'这是3D打印机摄像头画面（不是俯视，是从机身前下方斜着拍）。判断打印床面上是否存在任何非机器本身的物体（成品、半成品、测试块、工具、夹具、耗材残料都算；喷头、料架、机身、地面上的东西不算）。如果画面里基本看不到打印床面，第一行只输出 unknown。床面完全无外来物体=true，存在任何外来物体=false。只根据床面上确实能看清的物体下结论，不要猜测。第一行只输出 true、false 或 unknown（小写），第二行起中文简述依据。'
+)
+
+
 def _vision_bed_clear(jpg: str) -> dict:
-    """101 litellm deepseek-v4.1-flash 视觉判断床面（master key 内存取用不落盘）"""
+    """视觉判断床面是否为空（master key 内存取用，不落盘）。
+
+    2026-12-06 起：主路由不可用时退到备用模型；可用模型全部说 true 才判空床，任一说 false 判有物，
+    无可用模型或床面不可见判 None（交人工兜底）。返回值 fallback=True 表示结论来自备用模型（可信度较低）。
+    GLM 系列必须给 max_tokens>=1500，否则推理占满 token、content 为空。
+    备用只留 glm-5.3-flash：glm-5.3 实测不稳定（空床上凭空报有物、蓝件漏判），不要加回。
+    """
     import base64, re, subprocess as sp
     vlm_ssh = os.environ.get("KX_VLM_SSH", "")
     vlm_url = os.environ.get("KX_VLM_URL", "")
@@ -413,16 +441,48 @@ def _vision_bed_clear(jpg: str) -> dict:
     mk = re.search(r"sk-\S+", key).group(0)
     import requests as _rq
     img = base64.b64encode(open(jpg, "rb").read()).decode()
-    r = _rq.post(vlm_url,
-        headers={"Authorization": "Bearer " + mk},
-        json={"model": os.environ.get("KX_VLM_MODEL", "deepseek-v4.1-flash-ark"), "messages": [{"role": "user", "content": [
-            {"type": "text", "text": "这是3D打印机俯视摄像头画面。判断打印床面上是否存在任何非机器本身的物体（成品、半成品、测试块、工具、夹具、耗材残料都算；喷头和料架不算）。床面完全无外来物体=true，存在任何外来物体=false。第一行只输出 true 或 false（小写），第二行起中文简述依据。"},
-            {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + img}}]}]},
-        timeout=120)
-    desc = r.json()["choices"][0]["message"]["content"]
-    first = desc.strip().splitlines()[0].strip().upper() if desc.strip() else ""
-    return {"bed_clear": first.lower().startswith("true"),
-            "verdict": first[:20], "desc": desc[:200]}
+    models = [m for m in [os.environ.get("KX_VLM_MODEL", "deepseek-v4.1-flash-ark"),
+                          "glm-5.3-flash"] if m]
+    votes, errors, descs = {}, {}, []
+    for model in models:
+        try:
+            r = _rq.post(vlm_url, headers={"Authorization": "Bearer " + mk},
+                json={"model": model, "max_tokens": 1500, "messages": [{"role": "user", "content": [
+                    {"type": "text", "text": _VLM_PROMPT},
+                    {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + img}}]}]},
+                timeout=120)
+            if r.status_code != 200:
+                errors[model] = f"HTTP {r.status_code} {r.text.replace(mk, '<key>')}[:160]"
+                continue
+            content = ((r.json().get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+            lines = content.strip().splitlines()
+            first = lines[0].strip().lower() if lines else ""
+            if first.startswith("true"):
+                votes[model] = True
+            elif first.startswith("false"):
+                votes[model] = False
+            elif first.startswith("unknown"):
+                votes[model] = None
+            else:
+                errors[model] = f"无法解析: {content[:80]!r}"
+                continue
+            descs.append(f"[{model}] {' '.join(content.split())[:160]}")
+        except Exception as e:
+            errors[model] = f"{type(e).__name__}: {e}"[:200]
+    fallback = models[0] not in votes
+    if not votes:
+        return {"bed_clear": None, "verdict": "UNVERIFIED", "desc": "没有可用的视觉模型",
+                "votes": votes, "errors": errors, "fallback": fallback}
+    vals = list(votes.values())
+    if any(v is False for v in vals):
+        bed_clear = False
+    elif all(v is True for v in vals):
+        bed_clear = True
+    else:
+        bed_clear = None
+    verdict = "TRUE" if bed_clear is True else ("FALSE" if bed_clear is False else "UNKNOWN")
+    return {"bed_clear": bed_clear, "verdict": verdict, "desc": " | ".join(descs)[:600],
+            "votes": votes, "errors": errors, "fallback": fallback}
 
 
 @mcp.tool
