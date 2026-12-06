@@ -49,8 +49,10 @@ def load(config_path: str | Path | None = None) -> dict:
         cfg = tomllib.loads(p.read_text(encoding="utf-8"))
     base = p.parent if p.exists() else DEFAULT_DIR
 
-    def rel(key: str) -> str:
-        v = cfg.get(key, "") or ""
+    def rel(value: str) -> str:
+        # Callers pass the configured value itself; resolve it against the
+        # directory of the config file unless it is already absolute.
+        v = value or ""
         return str(Path(base) / v) if v and not os.path.isabs(v) else v
 
     out = {
