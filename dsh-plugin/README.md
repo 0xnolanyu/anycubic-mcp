@@ -18,16 +18,15 @@ The bundle's `cordis.patch.yml` inserts two rows:
 
 ## Setup
 
-1. Install the Python package and configure it (see the repository
-   [README](../README.md)):
+1. Install the Python package (see the repository [README](../README.md)):
 
    ```bash
    pipx install git+https://github.com/0xnolanyu/anycubic-mcp.git
-   anycubic-setup
    ```
 
-   This installs the `anycubic-mcp` command the bridge will run, writes
-   `~/.anycubic-mcp/config.toml`, and stores your session token.
+   This installs the `anycubic-mcp` command the bridge will run. The
+   configuration lives in `~/.anycubic-mcp/` — the home directory of the
+   user running DSH, on any operating system.
 
 2. Install the bundle in DSH: **Plugins > Add plugin** — point it at this
    local directory, or at `dsh-anycubic-mcp` on npm once the bundle is
@@ -37,6 +36,12 @@ The bundle's `cordis.patch.yml` inserts two rows:
 
 4. Start a new session. The tools appear as `mcp__anycubic__<tool>`, for
    example `mcp__anycubic__printer_status`.
+
+5. Ask the agent to set the printer up ("set up my Anycubic printer"). It
+   calls `setup_status`, asks you for whatever is missing — to sign in to the
+   Anycubic desktop app, and which printer to use — and saves it with
+   `setup_save`. You do not edit any file, and the session token never appears
+   in the conversation. `anycubic-setup` does the same in a terminal.
 
 Turning the plugin off removes the skill and the tools again. Nothing on the
 printer or in `~/.anycubic-mcp/` changes either way.
@@ -77,7 +82,8 @@ the executable. Verified on one machine (Windows, DSH 0.2.2-rc.5).
       config:
         serverName: anycubic
         transport: stdio
-        command: "C:\\path\\to\\Python312\\Scripts\\anycubic-mcp.exe" # absolute path
+        command: "C:\\path\\to\\Python312\\Scripts\\anycubic-mcp.exe" # absolute path on Windows
+        # macOS / Linux, e.g. a pipx install: "/Users/<you>/.local/bin/anycubic-mcp"
         args: []
         env:
           PYTHONIOENCODING: utf-8

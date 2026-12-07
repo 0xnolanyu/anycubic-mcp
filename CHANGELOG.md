@@ -19,6 +19,11 @@ First release of the installable package: a single consolidated MCP server
   first-layer anchoring, part↔colour↔slot alignment, bed-sweep path check,
   duplicate guard, and the empty-bed confirmation rule.
 - New tools: `rack_colours`, `declare_rack`, `verify_gcode`, `queue_confirm`.
+- Conversational setup: `setup_status` says what is missing and what to ask
+  the user for, `setup_save` stores the answers and the session token without
+  the user editing a file, `list_printers` lists the printers a token
+  reaches. The config lives under the running user's home directory
+  (`ANYCUBIC_MCP_HOME` or `ANYCUBIC_MCP_CONFIG` overrides it).
 - `cancel_print` (implemented; not yet exercised against a running print —
   stopping from the printer's screen remains the reliable path).
 - Vision with several OpenAI-compatible models: primary plus fallbacks,

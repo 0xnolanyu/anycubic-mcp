@@ -11,7 +11,7 @@ import time
 
 from mcp.server.fastmcp import FastMCP
 
-from . import config, gates, safety
+from . import config, gates, safety, settings, token_scan
 from .camera import capture_frame
 from .cloud import SLOT_COUNT, AnycubicCloud, CloudError
 from .colour_map import hex_dist, load_rack_actual, norm_hex, rack_actual_path, save_rack_actual
@@ -199,6 +199,134 @@ def _clear_rack() -> str:
     if os.path.exists(path):
         os.remove(path)
     return path
+
+
+# ---------------------------------------------------------------- setup
+def _base() -> str:
+    return os.environ.get("ANYCUBIC_BASE_URL") or token_scan.DEFAULT_BASE
+
+
+def _live_status(cfg: dict) -> dict:
+    """settings.status plus live checks: is the token valid, does the printer id exist?"""
+    state, detail, printers = "unchecked", "", None
+    if cfg["token"]:
+        try:
+            ok, msg = token_scan.validate(cfg["token"], base=_base())
+            state, detail = ("valid" if ok else "invalid"), msg
+            if ok:
+                printers = token_scan.list_printers(cfg["token"], base=_base())
+        except Exception as e:  # transport problems: report, do not fail the status call
+            detail += f" ({_err(e)})"
+    st = settings.status(cfg, token_state=state, token_detail=detail, printers=printers)
+    st["printers"] = printers
+    return st
+
+
+class _ScanTimeout(Exception):
+    """Raised from the scan's progress callback; not an OSError, so find_token cannot swallow it."""
+
+
+def _scan_token(seconds: float = 60.0) -> dict:
+    """Read the token of a running signed-in desktop app; bound the scan so the MCP call returns."""
+    deadline = time.monotonic() + seconds
+
+    def _watch(done, total):
+        if time.monotonic() > deadline:
+            raise _ScanTimeout
+
+    try:
+        found = token_scan.find_token(progress=_watch)
+    except _ScanTimeout:
+        return {"ok": False, "stage": "token_scan_timeout",
+                "msg": f"the memory scan did not finish within {seconds:.0f}s. Ask the user to run "
+                       "`anycubic-token --show` in a terminal and paste the token."}
+    if not found:
+        return {"ok": False, "stage": "token_not_found",
+                "msg": "no session token found in a running Anycubic desktop app. Ask the user to open "
+                       "Anycubic Slicer Next and sign in (and open its workbench/cloud page once), or to "
+                       "run `anycubic-token --show` in a terminal and paste the token."}
+    return {"ok": True, "token": found["token"], "process": found.get("process"), "pid": found.get("pid")}
+
+
+@mcp.tool()
+def setup_status() -> dict:
+    """See what this server still needs before it can talk to a printer.
+
+    Returns the two required items (session token, printer id) with their state,
+    the optional ones (camera, vision), the list of `missing` items and, for each
+    missing item, an `ask` text saying what to request from the user. Secrets are
+    masked. Start every new setup here: call it, ask the user for the `missing`
+    items as described in `ask`, and save the answers with setup_save. The user
+    never edits the config file.
+    """
+    return _live_status(config.load())
+
+
+@mcp.tool()
+def list_printers() -> dict:
+    """List the printers on the account, e.g. to let the user pick the printer id.
+
+    Needs a valid session token (see setup_status)."""
+    cfg = config.load()
+    if not cfg["token"]:
+        return {"ok": False, "stage": "token_missing",
+                "msg": "no session token configured yet; call setup_status and follow its `ask` texts"}
+    try:
+        rows = token_scan.list_printers(cfg["token"], base=_base())
+    except Exception as e:
+        return {"ok": False, "stage": "printers", "msg": _err(e)}
+    return {"ok": True, "printers": rows, "configured_printer_id": cfg["printer_id"]}
+
+
+@mcp.tool()
+def setup_save(printer_id=None, vision_base_url=None, vision_models=None, vision_api_key=None,
+               camera_enabled=None, kx_cam_exe=None, camera_dir=None, camera_timeout_s=None,
+               token=None, scan_token: bool = False) -> dict:
+    """Save what the user provided, so that the user never edits a config file.
+
+    Pass only what the user gave (None leaves a field unchanged): printer_id,
+    vision_base_url, vision_models, vision_api_key, camera_enabled, kx_cam_exe,
+    camera_dir, camera_timeout_s. The session token is not typed into a file:
+    pass scan_token=true to read it from a running signed-in Anycubic desktop
+    app, or pass `token` when the user pasted it. A token is validated against
+    the cloud before it is stored and goes to its own token file, never into the
+    config file. Returns the updated setup status (`missing` should be empty).
+    """
+    cfg = config.load()
+    path = cfg["config_path"]
+    saved: list[str] = []
+    try:
+        saved = settings.save(path, {
+            "printer_id": printer_id, "vision_base_url": vision_base_url,
+            "vision_models": vision_models, "vision_api_key": vision_api_key,
+            "camera_enabled": camera_enabled, "kx_cam_exe": kx_cam_exe, "camera_dir": camera_dir,
+            "camera_timeout_s": camera_timeout_s})["saved"]
+    except Exception as e:
+        return {"ok": False, "stage": "settings", "msg": _err(e), "config": path}
+    warnings: list[str] = []
+    tok_info = None
+    tok = str(token or "").strip()
+    if scan_token and not tok:
+        scan = _scan_token()
+        if scan["ok"]:
+            tok = scan["token"]
+        else:
+            warnings.append(scan["msg"])
+    if tok:
+        ok, msg = token_scan.validate(tok, base=_base())
+        if not ok:
+            return {"ok": False, "stage": "token_invalid", "msg": msg, "config": path, "saved": saved}
+        tok_file = cfg["token_file"] or os.path.join(cfg["home"], "session_token.txt")
+        token_scan.write_secret(tok_file, tok)
+        tok_info = {"saved": True, "file": tok_file, "masked": tok[:8] + "…", "valid": msg}
+    if not saved and not tok_info and not warnings:
+        return {"ok": False, "stage": "nothing_to_save",
+                "msg": "no field was given. Pass the values the user provided, or scan_token=true."}
+    st = _live_status(config.load())
+    st.update({"saved": saved, "token": tok_info, "warnings": warnings})
+    if os.environ.get("ANYCUBIC_TOKEN"):
+        st["warnings"].append("the ANYCUBIC_TOKEN environment variable is set and overrides the token file")
+    return st
 
 
 @mcp.tool()

@@ -40,15 +40,41 @@ Deps are `mcp>=1.2,<2` (mcp 2.x removed `FastMCP`) and `requests`.
 
 ## Setup
 
+Two things are needed before the server can talk to a printer: the **session
+token** and the **printer id**. Camera and vision are optional. Nobody edits a
+config file: an agent asks for what is missing and saves it, or a terminal
+wizard does the same.
+
+### In a conversation (recommended)
+
+Once the server is registered with an MCP client (DSH, Claude Desktop, …), ask
+the agent to set the printer up. It calls `setup_status`, which returns what is
+missing and, for each missing item, an `ask` text saying what to request from
+you. It asks you, then saves the answers with `setup_save`:
+
+| Item | How it gets saved | What you do |
+| --- | --- | --- |
+| Session token | `setup_save(scan_token=true)` reads it from a running, signed-in Anycubic desktop app | open Anycubic Slicer Next and sign in (on Windows open its workbench/cloud page once) |
+| Printer id | `list_printers` shows the printers on your account | say which one |
+| Camera, vision (optional) | `setup_save(kx_cam_exe=…, camera_dir=…, vision_base_url=…, vision_models=…, vision_api_key=…)` | give the paths and the endpoint if you want them |
+
+A token is validated against the cloud before it is stored and goes to its own
+file; it is never written into the config file and never appears in a tool
+result. When the memory scan finds nothing, the agent asks you to run
+`anycubic-token --show` and passes the pasted value as `setup_save(token=…)`.
+
+### In a terminal
+
 ```bash
 anycubic-setup
 ```
 
-The wizard writes the example config if missing, scans the memory of a
-running **logged-in Anycubic desktop app** (Anycubic Slicer Next) for your
-session token (bounded to 25 s; falls back to pasting a token), writes it to
-`~/.anycubic-mcp/session_token.txt` (mode 0600), lists your printers, and
-sets the `[printer] id` (flags: `--config`, `--printer-id`, `--yes`).
+The wizard does the same without an agent: it writes the example config if
+missing, scans the memory of a running **logged-in Anycubic desktop app**
+(Anycubic Slicer Next) for your session token (bounded to 25 s; falls back to
+pasting a token), writes it to `~/.anycubic-mcp/session_token.txt` (mode
+0600), lists your printers, and sets the `[printer] id` (flags: `--config`,
+`--printer-id`, `--yes`).
 
 ### The session token
 
@@ -66,12 +92,18 @@ app is unreadable (hardened runtime); follow the re-signed-copy procedure in
 
 ### Config file
 
-`~/.anycubic-mcp/config.toml` by default. `ANYCUBIC_MCP_HOME` moves the home
-directory; `ANYCUBIC_MCP_CONFIG` points at a specific file. Relative paths
-inside the file resolve against **the file's own directory**, so the folder
-can be moved between machines. Environment variables win over the file.
-`anycubic-setup` writes the current example; a copy also lives at
-[examples/config.example.toml](examples/config.example.toml).
+`~/.anycubic-mcp/config.toml` by default — the home directory of the user
+running the server (`%USERPROFILE%\.anycubic-mcp` on Windows,
+`~/.anycubic-mcp` on macOS and Linux); nothing in this project assumes a
+drive letter or a particular user folder. It is storage, not something to
+maintain by hand: `setup_save` and `anycubic-setup` write it. The setting
+names they take (`printer_id`, `kx_cam_exe`, `camera_dir`, `camera_timeout_s`,
+`vision_base_url`, `vision_models`, `vision_api_key`) map onto the keys below.
+`ANYCUBIC_MCP_HOME` moves the home directory; `ANYCUBIC_MCP_CONFIG` points at
+a specific file. Relative paths inside the file resolve against **the file's
+own directory**, so the folder can be moved between machines. Environment
+variables win over the file. `anycubic-setup` writes the current example; a
+copy also lives at [examples/config.example.toml](examples/config.example.toml).
 
 | Key | Default | Purpose |
 | --- | --- | --- |
@@ -133,6 +165,9 @@ internal. Every send/queue result echoes the actual `slot_map`.
 
 | Tool | Parameters | Purpose |
 | --- | --- | --- |
+| `setup_status` | — | what is still missing (`missing`, with an `ask` text per item); token validity and printer id checked live, secrets masked |
+| `setup_save` | `printer_id`, `token`, `scan_token`, `vision_base_url`, `vision_models`, `vision_api_key`, `camera_enabled`, `kx_cam_exe`, `camera_dir`, `camera_timeout_s` | save what the user provided; `scan_token=true` reads the token of a running signed-in desktop app; returns the updated setup status |
+| `list_printers` | — | the printers on the account, so the user can pick the printer id |
 | `printer_status` | — | busy/idle, clean-plate flag, nozzle and bed temperature, finished-print counter, cloud reason text |
 | `rack_colours` | — | colours the rack reports for slots 1..4, plus the operator's declared colours when present |
 | `declare_rack` | `colours: {"1": "#RRGGBB", …}` | record the colours an operator just loaded (1-based keys; `{}` deletes the declaration) |

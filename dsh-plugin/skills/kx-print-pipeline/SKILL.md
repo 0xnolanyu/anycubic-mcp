@@ -1,12 +1,19 @@
 ---
 name: kx-print-pipeline
 user-invocable: true
-description: Anycubic Kobra X + ACE 2 Pro multi-colour print pipeline — slicing strategy (by-layer vs by-object vs one job per part), layout and ordering rules that prevent gantry crashes, slot/colour alignment before every send, the safety gates of anycubic-mcp (send_print_job, verify_gcode, queue tools), token acquisition and refresh, camera/vision limits, and diagnosing failed prints. Use when sending G-code to an Anycubic cloud printer, slicing multi-colour jobs by object with OrcaSlicer, or investigating a print accident.
+description: Anycubic Kobra X + ACE 2 Pro multi-colour print pipeline — setting the printer up in a conversation (setup_status and setup_save, what to ask the user for, how the token is read and stored), slicing strategy (by-layer vs by-object vs one job per part), layout and ordering rules that prevent gantry crashes, slot/colour alignment before every send, the safety gates of anycubic-mcp (send_print_job, verify_gcode, queue tools), token acquisition and refresh, camera/vision limits, and diagnosing failed prints. Use when setting up or sending G-code to an Anycubic cloud printer, slicing multi-colour jobs by object with OrcaSlicer, or investigating a print accident.
 ---
 
 # KX print pipeline (Anycubic Kobra X + ACE 2 Pro)
 
-Every rule below was measured on this machine or replayed against its cloud history. Incident narratives: `docs/incidents.md`; reference numbers: `docs/switch-collision-and-tool-splitting.md` in the anycubic-mcp repo. **`slots` are 1-based in every MCP tool** (0-based conversion is internal). MCP tools: `printer_status`, `rack_colours`, `declare_rack`, `rack_detail`, `print_history`, `bed_photo`, `verify_gcode`, `send_print_job`, `cancel_print`, `queue_add/list/remove/process/confirm`. CLIs: `anycubic-setup`, `anycubic-token`, `anycubic-gate`, `anycubic-colour`.
+Every rule below was measured on this machine or replayed against its cloud history. Incident narratives: `docs/incidents.md`; reference numbers: `docs/switch-collision-and-tool-splitting.md` in the anycubic-mcp repo. **`slots` are 1-based in every MCP tool** (0-based conversion is internal). MCP tools: `setup_status`, `setup_save`, `list_printers`, `printer_status`, `rack_colours`, `declare_rack`, `rack_detail`, `print_history`, `bed_photo`, `verify_gcode`, `send_print_job`, `cancel_print`, `queue_add/list/remove/process/confirm`. CLIs: `anycubic-setup`, `anycubic-token`, `anycubic-gate`, `anycubic-colour`.
+
+## Setup and token refresh — the user never edits a file
+
+- New machine, or a tool answering `token_missing`, or the cloud answering `10001` (login expired): call `setup_status`. It returns `missing` and, for each missing item, an `ask` text — follow it instead of sending the user to a config file.
+- Token: ask the user to open Anycubic Slicer Next and sign in (on Windows open its workbench/cloud page once), then `setup_save(scan_token=true)`. Only when the scan finds nothing: the user runs `anycubic-token --show` in a terminal and the pasted value goes into `setup_save(token=…)`. Never echo a token into the conversation and never write it into `config.toml`; the tool validates it and stores it in its own file.
+- Printer id: `list_printers`, show the names, ask which one, `setup_save(printer_id=…)`.
+- Camera and vision are optional: offer them once (`setup_save(kx_cam_exe=…, camera_dir=…, vision_base_url=…, vision_models=…, vision_api_key=…)`); never block a print on them.
 
 ## Toolchain
 
