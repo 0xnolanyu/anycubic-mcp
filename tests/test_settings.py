@@ -76,12 +76,13 @@ def test_status_asks_again_for_an_expired_token_and_an_unknown_printer():
 
 
 # ---------------------------------------------------------------- settings.save
-def test_save_creates_the_file_and_load_reads_it_back(home):
+def test_save_creates_the_file_and_load_reads_it_back(home, tmp_path):
+    exe = str(tmp_path / "tools" / "kx_cam.exe")           # absolute on every platform
     path = str(home / CONFIG)
     res = settings.save(path, {
         "printer_id": "7", "vision_base_url": "http://127.0.0.1:4000/v1/",
         "vision_models": "glm-5.3-flash, other-model", "vision_api_key": "k3y",
-        "camera_enabled": "false", "kx_cam_exe": r"C:\tools\kx_cam.exe", "camera_timeout_s": "30"})
+        "camera_enabled": "false", "kx_cam_exe": exe, "camera_timeout_s": "30"})
     assert res["saved"] == sorted(["printer_id", "vision_base_url", "vision_models", "vision_api_key",
                                    "camera_enabled", "kx_cam_exe", "camera_timeout_s"])
     cfg = config.load()
@@ -90,7 +91,6 @@ def test_save_creates_the_file_and_load_reads_it_back(home):
     assert cfg["vision_models"] == ["glm-5.3-flash", "other-model"]
     assert cfg["vision_api_key"] == "k3y"
     assert cfg["camera_enabled"] is False and cfg["camera_timeout_s"] == 30
-    exe = r"C:\tools\kx_cam.exe"
     assert os.path.normcase(os.path.normpath(cfg["kx_cam_exe"])) == os.path.normcase(os.path.normpath(exe))
 
 
